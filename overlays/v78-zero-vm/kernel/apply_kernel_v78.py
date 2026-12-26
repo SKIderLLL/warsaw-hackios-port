@@ -84,25 +84,25 @@ def patch_vm_apple_protect(xnu_src: pathlib.Path) -> None:
     )
 
 
-def patch_miniamfi_entitlements(xnu_src: pathlib.Path) -> None:
+def patch_miniamfi_entitlements(xnu_src: pathlib.Path, kernel_repo: pathlib.Path | None = None) -> None:
     p = xnu_src / "libkern/amfi/miniamfi_entitlements.cpp"
-    text = p.read_text(encoding="utf-8")
-    if "miniamfi_copy_teamid" in text:
+    if "miniamfi_copy_teamid" in p.read_text(encoding="utf-8"):
         print("  [skip] libkern/amfi/miniamfi_entitlements.cpp: miniamfi_copy_teamid (already applied)")
-        return
+    else:
+        text = p.read_text(encoding="utf-8")
 
-    decl_old = 'bool miniamfi_entitlement_present(struct proc *proc, const char *name);\n'
-    decl_new = (
-        'bool miniamfi_entitlement_present(struct proc *proc, const char *name);\n'
-        'int miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size);\n'
-        'bool rw_minimac_extract_teamid(const char *team_ent, const char *app_id_ent,\n'
-        '    char *out_buf, size_t out_size);\n'
-    )
-    if text.count(decl_old) != 1:
-        raise RuntimeError("anchor not found for miniamfi_copy_teamid decl")
-    text = text.replace(decl_old, decl_new, 1)
+        decl_old = 'bool miniamfi_entitlement_present(struct proc *proc, const char *name);\n'
+        decl_new = (
+            'bool miniamfi_entitlement_present(struct proc *proc, const char *name);\n'
+            'int miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size);\n'
+            'bool rw_minimac_extract_teamid(const char *team_ent, const char *app_id_ent,\n'
+            '    char *out_buf, size_t out_size);\n'
+        )
+        if text.count(decl_old) != 1:
+            raise RuntimeError("anchor not found for miniamfi_copy_teamid decl")
+        text = text.replace(decl_old, decl_new, 1)
 
-    impl = """
+        impl = """
 /*
  * Fallback TeamIdentifier resolution for third-party App Store binaries whose
  * CodeDirectory carries teamOffset == 0 (e.g. offline ldid fallback).
@@ -134,8 +134,15 @@ miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size)
 \treturn ok ? 0 : ENOENT;
 }
 """
-    p.write_text(text + impl, encoding="utf-8")
-    print("  [ok]   libkern/amfi/miniamfi_entitlements.cpp: add miniamfi_copy_teamid")
+        p.write_text(text + impl, encoding="utf-8")
+        print("  [ok]   libkern/amfi/miniamfi_entitlements.cpp: add miniamfi_copy_teamid")
+
+    # Keep xnu/files/ in sync so build-macos.sh does not overwrite miniamfi_entitlements.cpp.
+    if kernel_repo is not None:
+        mirror = kernel_repo / "xnu/files/libkern/amfi/miniamfi_entitlements.cpp"
+        if mirror.parent.is_dir():
+            shutil.copy2(p, mirror)
+            print("  [sync] xnu/files/libkern/amfi/miniamfi_entitlements.cpp")
 
 
 def patch_kern_proc(xnu_src: pathlib.Path) -> None:
@@ -433,7 +440,7 @@ def main() -> int:
     patch_bsd_conf_files(xnu_src)
     patch_bsd_init(xnu_src)
     patch_vm_apple_protect(xnu_src)
-    patch_miniamfi_entitlements(xnu_src)
+    patch_miniamfi_entitlements(xnu_src, kernel_repo)
     patch_kern_proc(xnu_src)
     patch_vfs_lookup(xnu_src)
     patch_vfs_syscalls(xnu_src)
