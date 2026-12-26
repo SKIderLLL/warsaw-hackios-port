@@ -130,6 +130,11 @@ jobs:
           if ! grep -q -- '-DWARSAW_PANEL' xnu26/build-macos.sh; then
             sed -i '' 's/-fwrapv"/-fwrapv -DWARSAW_PANEL"/' xnu26/build-macos.sh
           fi
+          # Ensure mc_ce_arm64.o is built with -mgeneral-regs-only so Clang cannot allocate
+          # NEON/FP registers across inline asm blocks that omit v* clobbers under -DKERNEL.
+          if ! grep -q -- 'mc_ce_arm64.o_CFLAGS_ADD' "$XNU26_SRC/osfmk/conf/Makefile.arm64"; then
+            printf '\nmc_ce_arm64.o_CFLAGS_ADD += -mgeneral-regs-only\n' >> "$XNU26_SRC/osfmk/conf/Makefile.arm64"
+          fi
           grep -- 'cflags=' xnu26/build-macos.sh
           echo "=== Exporting kernel headers for deps-macos.sh --stage2 ==="
           bash xnu26/build-macos.sh exporthdrs installhdrs > out/xnu26-hdrs.log 2>&1 || {

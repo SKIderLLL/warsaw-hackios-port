@@ -1,7 +1,7 @@
 From 4fd323cfc43d374cffbfae4c28a36702fd986012 Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 13:55:57 +0800
-Subject: [PATCH 1/3] warsaw: add warsaw.conf and WARSAW_PANEL 1280x2772 loader
+Subject: [PATCH 1/4] warsaw: add warsaw.conf and WARSAW_PANEL 1280x2772 loader
  fallback
 
 ---
@@ -72,7 +72,7 @@ index 2885bc7..8765978 100644
 From a1027c61fe38526eb77758abde0b6691231ae793 Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 14:23:21 +0800
-Subject: [PATCH 2/3] warsaw: guard DCS init level, measured camera cutout, FP
+Subject: [PATCH 2/4] warsaw: guard DCS init level, measured camera cutout, FP
  panel dims, and loader UI label
 
 ---
@@ -185,7 +185,7 @@ index a1a65cc..394a906 100644
 From afe6ee4f10ae0ba717b556e76b7bc6843cdeff6a Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 14:49:19 +0800
-Subject: [PATCH 3/3] warsaw: fix PAYLOAD_BASE to 0xF0000000 matching
+Subject: [PATCH 3/4] warsaw: fix PAYLOAD_BASE to 0xF0000000 matching
  MemoryMapLib.c
 
 ---
@@ -207,6 +207,164 @@ index 33e6673..4d397ae 100644
  
  # --- kernel and loader -----------------------------------------------------------------------------
  FB_BASE=0x00000000              # GOP-less fallback uses splash_region 0xFC800000 (1280x2772, stride 5120)
+-- 
+2.55.0.windows.3
+
+
+From 0dc4f169f59695b49bfeed759726d2f24588e1e1 Mon Sep 17 00:00:00 2001
+From: warsaw-port <warsaw-port@local>
+Date: Sat, 26 Dec 2026 17:08:16 +0800
+Subject: [PATCH 4/4] minicrypto: keep sha512 compression loop inside a single
+ asm block
+
+---
+ xnu/files/osfmk/minicrypto/mc_ce_arm64.c | 130 ++++++++++++++---------
+ 1 file changed, 79 insertions(+), 51 deletions(-)
+
+diff --git a/xnu/files/osfmk/minicrypto/mc_ce_arm64.c b/xnu/files/osfmk/minicrypto/mc_ce_arm64.c
+index 692208b..5b21d95 100644
+--- a/xnu/files/osfmk/minicrypto/mc_ce_arm64.c
++++ b/xnu/files/osfmk/minicrypto/mc_ce_arm64.c
+@@ -634,60 +634,88 @@ mc_ce_sha512_compress(uint64_t state[8], size_t nblocks, const void *in)
+ 			sched[i] = sched[i - 16] + s0 + sched[i - 7] + s1;
+ 		}
+ 
+-		uint64_t a = state[0], b = state[1], c = state[2], d = state[3];
+-		uint64_t e = state[4], f = state[5], g = state[6], h = state[7];
+-
+-		for (int r = 0; r < 80; r += 2) {
+-			uint64_t w0 = sched[r], w1 = sched[r + 1];
+-			uint64_t k0 = sha512_k[r], k1 = sha512_k[r + 1];
+-
+-			uint64_t w_in[2] = { g + k1 + w1, h + k0 + w0 };
+-			uint64_t xy[8] = { f, g, d, e, c, 0, a, b };
+-			uint64_t t1[2], a_new[2];
+-
+-			__asm__ volatile(
+-				".arch armv8-a+crypto+sha3\n\t"
+-				"ldp q0, q1, [%1]\n\t"
+-				"ldr q2, [%0]\n\t"
+-				"sha512h q2, q0, v1.2d\n\t"
+-				"str q2, [%2]\n\t"
+-				"ldp q3, q4, [%1, #32]\n\t"
+-				"sha512h2 q2, q3, v4.2d\n\t"
+-				"str q2, [%3]\n\t"
+-				:: "r"(w_in), "r"(xy), "r"(t1), "r"(a_new)
++		const uint64_t *wptr = sched;
++		const uint64_t *kptr = sha512_k;
++
++		/*
++		 * Keep the entire 80-round (40 x 2-round) compression loop inside a
++		 * single asm block so the compiler cannot keep live values in v0..v4
++		 * across sha512h/sha512h2 even if -mgeneral-regs-only is not enabled.
++		 */
++		__asm__ volatile(
++			".arch armv8-a+crypto+sha3\n\t"
++			"ldp x8,  x9,  [%[st], #0]\n\t"
++			"ldp x10, x11, [%[st], #16]\n\t"
++			"ldp x12, x13, [%[st], #32]\n\t"
++			"ldp x14, x15, [%[st], #48]\n\t"
++			"mov w16, #40\n\t"
++			"1:\n\t"
++			"ldp x6,  x7,  [%[w]], #16\n\t"
++			"ldp x4,  x5,  [%[k]], #16\n\t"
++			"add x4,  x4,  x6\n\t"
++			"add x4,  x4,  x15\n\t"
++			"add x5,  x5,  x7\n\t"
++			"add x5,  x5,  x14\n\t"
++
++			"fmov d0, x13\n\t"
++			"ins  v0.d[1], x14\n\t"
++			"fmov d1, x11\n\t"
++			"ins  v1.d[1], x12\n\t"
++			"fmov d2, x5\n\t"
++			"ins  v2.d[1], x4\n\t"
++			"sha512h q2, q0, v1.2d\n\t"
++			"fmov x6, d2\n\t"
++			"umov x7, v2.d[1]\n\t"
++
++			"fmov d3, x10\n\t"
++			"ins  v3.d[1], xzr\n\t"
++			"fmov d4, x8\n\t"
++			"ins  v4.d[1], x9\n\t"
++			"sha512h2 q2, q3, v4.2d\n\t"
++			"fmov x4, d2\n\t"
++			"umov x5, v2.d[1]\n\t"
++
++			"add  x11, x11, x7\n\t"
++			"add  x10, x10, x6\n\t"
++			"mov  x15, x13\n\t"
++			"mov  x14, x12\n\t"
++			"mov  x13, x11\n\t"
++			"mov  x12, x10\n\t"
++			"mov  x11, x9\n\t"
++			"mov  x10, x8\n\t"
++			"mov  x9,  x5\n\t"
++			"mov  x8,  x4\n\t"
++
++			"subs w16, w16, #1\n\t"
++			"b.ne 1b\n\t"
++
++			"ldp x4, x5, [%[st], #0]\n\t"
++			"add x4, x4, x8\n\t"
++			"add x5, x5, x9\n\t"
++			"stp x4, x5, [%[st], #0]\n\t"
++			"ldp x4, x5, [%[st], #16]\n\t"
++			"add x4, x4, x10\n\t"
++			"add x5, x5, x11\n\t"
++			"stp x4, x5, [%[st], #16]\n\t"
++			"ldp x4, x5, [%[st], #32]\n\t"
++			"add x4, x4, x12\n\t"
++			"add x5, x5, x13\n\t"
++			"stp x4, x5, [%[st], #32]\n\t"
++			"ldp x4, x5, [%[st], #48]\n\t"
++			"add x4, x4, x14\n\t"
++			"add x5, x5, x15\n\t"
++			"stp x4, x5, [%[st], #48]\n\t"
++			: [w] "+&r"(wptr), [k] "+&r"(kptr)
++			: [st] "r"(state)
+ #ifdef KERNEL
+-				: "memory"
++			: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++			  "x12", "x13", "x14", "x15", "x16", "cc", "memory"
+ #else
+-				: "v0", "v1", "v2", "v3", "v4", "memory"
++			: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++			  "x12", "x13", "x14", "x15", "x16",
++			  "v0", "v1", "v2", "v3", "v4", "cc", "memory"
+ #endif
+-			);
+-
+-			uint64_t t1_0 = t1[1];
+-			uint64_t t1_1 = t1[0];
+-			uint64_t a1 = a_new[1];
+-			uint64_t a2 = a_new[0];
+-
+-			uint64_t e1 = d + t1_0;
+-			uint64_t e2 = c + t1_1;
+-
+-			h = f;
+-			g = e;
+-			f = e1;
+-			e = e2;
+-			d = b;
+-			c = a;
+-			b = a1;
+-			a = a2;
+-		}
+-
+-		state[0] += a;
+-		state[1] += b;
+-		state[2] += c;
+-		state[3] += d;
+-		state[4] += e;
+-		state[5] += f;
+-		state[6] += g;
+-		state[7] += h;
++		);
+ 	}
+ }
+ 
 -- 
 2.55.0.windows.3
 
