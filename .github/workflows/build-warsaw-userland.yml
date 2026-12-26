@@ -56,8 +56,10 @@ jobs:
           git clone --depth 1 --branch main https://github.com/iola1999/hackios-redmi-k90-annibale.git top
           git clone --depth 1 --branch "${{ inputs.userland_branch }}" https://github.com/iola1999/hackios-xnu-userland.git hackios-xnu-userland
           git clone --depth 1 --branch k90-port https://github.com/iola1999/hackios-xnu-kernel.git hackios-xnu-kernel
+          git clone --depth 1 --branch k90-port https://github.com/iola1999/TrollStore.git TrollStore
           git -C hackios-xnu-userland log --oneline -n 3
-          ls -la top/tools/ipsw/
+          git -C TrollStore log --oneline -n 3
+          ls -la TrollStore/build_k90.sh top/tools/ipsw/
 
       - name: Download & decrypt iOS 26.6.2 (23G90) IPSW members
         if: ${{ !inputs.skip_ipsw_extract }}
