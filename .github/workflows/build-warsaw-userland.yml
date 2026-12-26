@@ -1,0 +1,148 @@
+name: Build warsaw iOS 26 Userland & flashboot.apfs (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_ipsw_extract:
+        description: "Dry-run check only (skip 10.4 GB IPSW download)"
+        type: boolean
+        required: false
+        default: false
+      userland_branch:
+        description: "Upstream hackios-xnu-userland branch"
+        type: string
+        required: false
+        default: "k90-port"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: warsaw-userland-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-userland:
+    name: Build iOS 26 Userland on macOS 15
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout warsaw-port
+        uses: actions/checkout@v4
+
+      - name: Aggressively free disk space on macOS runner
+        run: |
+          df -h
+          sudo rm -rf /usr/local/share/android-sdk /Users/runner/Library/Android/sdk 2>/dev/null || true
+          sudo rm -rf /usr/local/share/dotnet 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/node_modules 2>/dev/null || true
+          xcrun simctl delete all 2>/dev/null || true
+          brew cleanup --prune=all 2>/dev/null || true
+          rm -rf "$HOME/Library/Caches"/* 2>/dev/null || true
+          df -h
+
+      - name: Install Homebrew tools & Python deps
+        run: |
+          brew update
+          brew install sevenzip llvm lld || true
+          python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
+          7zz | head -n 2
+
+      - name: Clone upstream repos (public sources only)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ws"
+          cd "$RUNNER_TEMP/ws"
+          git clone --depth 1 --branch main https://github.com/iola1999/hackios-redmi-k90-annibale.git top
+          git clone --depth 1 --branch "${{ inputs.userland_branch }}" https://github.com/iola1999/hackios-xnu-userland.git hackios-xnu-userland
+          git clone --depth 1 --branch k90-port https://github.com/iola1999/hackios-xnu-kernel.git hackios-xnu-kernel
+          git -C hackios-xnu-userland log --oneline -n 3
+          ls -la top/tools/ipsw/
+
+      - name: Download & decrypt iOS 26.6.2 (23G90) IPSW members
+        if: ${{ !inputs.skip_ipsw_extract }}
+        run: |
+          cd "$RUNNER_TEMP/ws"
+          D="$RUNNER_TEMP/ws/hackios-xnu-kernel/out/ipsw/v57/26"
+          mkdir -p "$D"
+          URL="https://updates.cdn-apple.com/2026SummerFCS/c2f9fa07-0acc-4038-99f4-d7a4b1ac9c06/iPhone18,3_26.6.2_23G90_Restore.ipsw"
+          echo "=== Fetching os.dmg.aea ==="
+          python3 top/tools/ipsw/fetch.py 094-96558-090.dmg.aea "$D/os.dmg.aea" "$URL" 11481186987
+          python3 top/tools/ipsw/aea.py "$D/os.dmg.aea" "$D/os.dmg"
+          rm -f "$D/os.dmg.aea"
+          df -h
+
+          echo "=== Fetching systemos.dmg.aea ==="
+          python3 top/tools/ipsw/fetch.py 094-95851-092.dmg.aea "$D/systemos.dmg.aea" "$URL" 11481186987
+          python3 top/tools/ipsw/aea.py "$D/systemos.dmg.aea" "$D/systemos.dmg"
+          rm -f "$D/systemos.dmg.aea"
+          df -h
+
+          echo "=== Fetching appos.dmg ==="
+          python3 top/tools/ipsw/fetch.py 094-96441-094.dmg "$D/appos.dmg" "$URL" 11481186987
+          ls -lh "$D"
+          df -h
+
+      - name: Extract IPSW files via ios26/fetch.sh
+        if: ${{ !inputs.skip_ipsw_extract }}
+        run: |
+          cd "$RUNNER_TEMP/ws/hackios-xnu-userland"
+          ln -sfn ../hackios-xnu-kernel/out out
+          bash ios26/fetch.sh
+          # Remove raw IPSW dmgs after extraction to maximize free disk space
+          rm -f "$RUNNER_TEMP/ws/hackios-xnu-kernel/out/ipsw/v57/26/"{os,systemos}.dmg
+          df -h
+
+      - name: Patch userland/build.sh to skip missing private vendor fw-camera during CI
+        if: ${{ !inputs.skip_ipsw_extract }}
+        run: |
+          cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
+          # Do not fail CI when private annibale/warsaw camera sensormodules are absent;
+          # warsaw camera tables (.tab/.isp) and firmware are merged locally on Windows/WSL2.
+          python3 -c '
+          p = "build.sh"
+          s = open(p, "r", encoding="utf-8").read()
+          old = "\tif [ ! -f \"$camera_module\" ]; then\n\t\techo \"build.sh: missing original camera sensor module: $camera_module\" >&2\n\t\texit 1\n\tfi"
+          new = "\tif [ ! -f \"$camera_module\" ]; then\n\t\techo \"build.sh: [ci-skip] missing private camera sensor module: $camera_module\" >&2\n\t\tcontinue\n\tfi"
+          assert old in s, "expected camera_module check block not found"
+          open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+          print("Patched build.sh camera_module check -> continue")
+          '
+
+      - name: Build iOS 26 userland root/ baseline (COMPILE_ONLY=1 SHARE=1)
+        if: ${{ !inputs.skip_ipsw_extract }}
+        run: |
+          cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          IOS=../ios26 COMPILE_ONLY=1 SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/userland-build.log"
+          ls -lh root/ || true
+
+      - name: Build flashboot.apfs (FLASHBOOT=1 FLASHBOOT_ONLY=1 CRYPTEXES=flash)
+        if: ${{ !inputs.skip_ipsw_extract }}
+        run: |
+          cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
+          IOS=../ios26 FLASHBOOT=1 FLASHBOOT_ONLY=1 CRYPTEXES=flash SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/flashboot-build.log"
+          ls -lh flashboot.apfs || true
+
+      - name: Stage artifacts & publish to Private GitHub Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OUT="$RUNNER_TEMP/artifacts"
+          mkdir -p "$OUT"
+          U="$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
+          if [ -d "$U/root" ]; then
+            echo "=== Packing userland-root.tar.gz ==="
+            tar -czf "$OUT/userland-root.tar.gz" -C "$U" root
+          fi
+          [ -f "$U/flashboot.apfs" ] && cp -f "$U/flashboot.apfs" "$OUT/" || true
+          (cd "$OUT" && shasum -a 256 * > SHA256SUMS.txt 2>/dev/null || true)
+          ls -lh "$OUT"
+          TAG="ci-userland-r${{ github.run_number }}"
+          if [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
+            gh release create "$TAG" "$OUT"/* \
+              --title "CI Userland: $TAG" \
+              --notes "Automated private iOS 26 userland + flashboot.apfs build (${{ github.sha }})" \
+              --prerelease || true
+          fi
