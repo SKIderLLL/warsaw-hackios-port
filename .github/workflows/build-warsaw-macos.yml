@@ -23,7 +23,7 @@ on:
         default: "k90-port"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: warsaw-macos-${{ github.ref }}
@@ -155,9 +155,25 @@ jobs:
 
       - name: Upload build artifacts
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: warsaw-macos-${{ inputs.build_target }}-${{ github.run_number }}
           path: ${{ runner.temp }}/artifacts/
           retention-days: 7
           if-no-files-found: warn
+
+      - name: Publish artifacts to Private GitHub Release (fallback if artifact quota full)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OUT="$RUNNER_TEMP/artifacts"
+          TAG="ci-${{ inputs.build_target }}-r${{ github.run_number }}"
+          if [ -d "$OUT" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
+            tar -czf "$RUNNER_TEMP/warsaw-artifacts.tar.gz" -C "$OUT" .
+            gh release create "$TAG" "$RUNNER_TEMP/warsaw-artifacts.tar.gz" \
+              --title "CI Build: $TAG" \
+              --notes "Automated private build (${{ github.sha }})" \
+              --prerelease || true
+          fi

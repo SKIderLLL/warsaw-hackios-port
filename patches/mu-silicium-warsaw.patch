@@ -1,4 +1,4 @@
-﻿From 6a46e48da91a3f91e351db9aa7691db12a492ccc Mon Sep 17 00:00:00 2001
+From 6a46e48da91a3f91e351db9aa7691db12a492ccc Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 13:55:57 +0800
 Subject: [PATCH] warsaw: add warsawPkg, warsaw.toml, live DTB, and p12x panel
