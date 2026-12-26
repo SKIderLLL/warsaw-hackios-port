@@ -71,6 +71,11 @@ jobs:
           python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          # Provide `nproc` shim for xnu Makefile on macOS (avoids installing coreutils)
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\nsysctl -n hw.ncpu\n' > "$RUNNER_TEMP/bin/nproc"
+          chmod +x "$RUNNER_TEMP/bin/nproc"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Clone hackios-xnu-kernel and apply warsaw patch
         run: |
