@@ -1,7 +1,7 @@
 From 4fd323cfc43d374cffbfae4c28a36702fd986012 Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 13:55:57 +0800
-Subject: [PATCH 1/5] warsaw: add warsaw.conf and WARSAW_PANEL 1280x2772 loader
+Subject: [PATCH 1/6] warsaw: add warsaw.conf and WARSAW_PANEL 1280x2772 loader
  fallback
 
 ---
@@ -72,7 +72,7 @@ index 2885bc7..8765978 100644
 From a1027c61fe38526eb77758abde0b6691231ae793 Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 14:23:21 +0800
-Subject: [PATCH 2/5] warsaw: guard DCS init level, measured camera cutout, FP
+Subject: [PATCH 2/6] warsaw: guard DCS init level, measured camera cutout, FP
  panel dims, and loader UI label
 
 ---
@@ -185,7 +185,7 @@ index a1a65cc..394a906 100644
 From afe6ee4f10ae0ba717b556e76b7bc6843cdeff6a Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 14:49:19 +0800
-Subject: [PATCH 3/5] warsaw: fix PAYLOAD_BASE to 0xF0000000 matching
+Subject: [PATCH 3/6] warsaw: fix PAYLOAD_BASE to 0xF0000000 matching
  MemoryMapLib.c
 
 ---
@@ -214,7 +214,7 @@ index 33e6673..4d397ae 100644
 From 0dc4f169f59695b49bfeed759726d2f24588e1e1 Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 17:08:16 +0800
-Subject: [PATCH 4/5] minicrypto: keep sha512 compression loop inside a single
+Subject: [PATCH 4/6] minicrypto: keep sha512 compression loop inside a single
  asm block
 
 ---
@@ -372,7 +372,7 @@ index 692208b..5b21d95 100644
 From 41f0778b36003de7c51be3593b8fcc30516d86be Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 18:15:21 +0800
-Subject: [PATCH 5/5] goodix: log raw reports/rest transitions and poll when
+Subject: [PATCH 5/6] goodix: log raw reports/rest transitions and poll when
  INT stays low
 
 ---
@@ -434,6 +434,40 @@ index 2368faf..11fe030 100644
  			uint32_t ms = goodix_any_contact_down() ? GOODIX_FALLBACK_US / 1000u : GOODIX_RESTING_MS;
  
  			int_wait(answered, ANNIBALE_TOUCH_MODE_ON, annibale_rest_deadline(ms, ms));
+-- 
+2.55.0.windows.3
+
+
+From 134766102812d4c2b35b09b492d16540460e3519 Mon Sep 17 00:00:00 2001
+From: warsaw-port <warsaw-port@local>
+Date: Sat, 26 Dec 2026 18:54:29 +0800
+Subject: [PATCH 6/6] warsaw: fix camera hole top from 0 to 82 to remove black
+ stem above island
+
+---
+ xnu/files/iokit/Kernel/MiniFramebufferIsland.h | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferIsland.h b/xnu/files/iokit/Kernel/MiniFramebufferIsland.h
+index 561bf5a..a091c5c 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferIsland.h
++++ b/xnu/files/iokit/Kernel/MiniFramebufferIsland.h
+@@ -59,12 +59,13 @@
+  * is the island alone.
+  */
+ #ifdef WARSAW_PANEL
+-/* warsaw (REDMI K90 Ultra) camera hole from `dumpsys display`: Rect(605, 0 - 675, 152) on 1280 x 2772. */
++/* warsaw (REDMI K90 Ultra) camera hole from `dumpsys display`: Rect(605, 0 - 675, 152) on 1280 x 2772.
++ * Bounding rect includes the top bezel (y=0); round 70 px hole sits at y=82..152 inside the island. */
+ #define FB_ISLAND_HOLE_PANEL_WIDTH      1280u
+ #define FB_ISLAND_HOLE_PANEL_HEIGHT     2772u
+ #ifndef FB_ISLAND_HOLE_RIGHT
+ #define FB_ISLAND_HOLE_LEFT             605
+-#define FB_ISLAND_HOLE_TOP              0
++#define FB_ISLAND_HOLE_TOP              82
+ #define FB_ISLAND_HOLE_RIGHT            675
+ #define FB_ISLAND_HOLE_BOTTOM           152
+ #endif
 -- 
 2.55.0.windows.3
 
