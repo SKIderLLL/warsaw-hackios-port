@@ -67,9 +67,10 @@ jobs:
       - name: Install Homebrew build tools
         run: |
           brew update
-          brew install llvm sevenzip || true
+          brew install llvm lld sevenzip || true
           python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
       - name: Clone hackios-xnu-kernel and apply warsaw patch
         run: |
