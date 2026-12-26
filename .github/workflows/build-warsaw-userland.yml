@@ -45,7 +45,7 @@ jobs:
       - name: Install Homebrew tools & Python deps
         run: |
           brew update
-          brew install sevenzip llvm lld || true
+          brew install sevenzip llvm lld go || true
           python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
           7zz | head -n 2
 
@@ -112,17 +112,19 @@ jobs:
       - name: Build iOS 26 userland root/ baseline (COMPILE_ONLY=1 SHARE=1)
         if: ${{ !inputs.skip_ipsw_extract }}
         run: |
+          set -euo pipefail
           cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
           mkdir -p "$RUNNER_TEMP/artifacts"
           IOS=../ios26 COMPILE_ONLY=1 SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/userland-build.log"
-          ls -lh root/ || true
+          ls -lh root/
 
       - name: Build flashboot.apfs (FLASHBOOT=1 FLASHBOOT_ONLY=1 CRYPTEXES=flash)
         if: ${{ !inputs.skip_ipsw_extract }}
         run: |
+          set -euo pipefail
           cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
           IOS=../ios26 FLASHBOOT=1 FLASHBOOT_ONLY=1 CRYPTEXES=flash SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/flashboot-build.log"
-          ls -lh flashboot.apfs || true
+          ls -lh flashboot.apfs
 
       - name: Stage artifacts & publish to Private GitHub Release
         if: always()
