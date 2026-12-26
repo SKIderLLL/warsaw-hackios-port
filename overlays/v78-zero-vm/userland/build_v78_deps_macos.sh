@@ -20,6 +20,7 @@ IOSSTORE_SHA="9883225cbacb7af257477d009eaa2ef1dda2abba"
 
 OUT_DIR="${OUT_DIR:-${PWD}/v78-deps}"
 STAGE_DIR="${STAGE_DIR:-${OUT_DIR}/src}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_MIN="${IOS_MIN:-26.0}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 
@@ -42,6 +43,9 @@ clone_pinned() {
     git -C "$dir" fetch --depth=1 origin "$sha" 2>/dev/null || git -C "$dir" fetch origin
   fi
   git -C "$dir" checkout --force "$sha"
+  if [ -f "$dir/.gitmodules" ]; then
+    git -C "$dir" submodule update --init --recursive --depth=1
+  fi
 }
 
 echo "==> [1/4] Fetching pinned upstream dependencies..."
@@ -76,6 +80,15 @@ ln -sfn "$MBED_SRC" "$OUT_DIR/mbedtls"
 echo "==> [3/4] Building apple-auth ADI core (arm64e iOS ${IOS_MIN})..."
 AA_SRC="$STAGE_DIR/apple-auth"
 AA_BUILD="$STAGE_DIR/apple-auth-build-arm64e"
+AA_PATCH="$SCRIPT_DIR/apple-auth-store-v1-md.patch"
+if [ -f "$AA_PATCH" ]; then
+  if git -C "$AA_SRC" apply --reverse --check "$AA_PATCH" 2>/dev/null; then
+    echo "  [skip] apple-auth-store-v1-md.patch (already applied)"
+  else
+    git -C "$AA_SRC" apply "$AA_PATCH"
+    echo "  [ok]   applied apple-auth-store-v1-md.patch"
+  fi
+fi
 if [ ! -s "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a" ] || [ "${FORCE_REBUILD:-0}" = "1" ]; then
   rm -rf "$AA_BUILD" "$OUT_DIR/arm64e/aa_obj"
   mkdir -p "$OUT_DIR/arm64e/aa_obj"
