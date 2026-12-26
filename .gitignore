@@ -1,0 +1,19 @@
+# Large raw partition backups & vendor firmware (keep local only)
+backup/
+fw/
+*.img
+*.img.gz
+*.part
+
+# Local virtual environments & build outputs
+.venv-uefi/
+out/
+build/
+Build/
+__pycache__/
+*.pyc
+
+# Nested cloned upstream repositories (tracked via patches/ & src/CHANGES.md)
+src/hackios-mu-silicium/
+src/hackios-xnu-kernel/
+src/hackios-xnu-userland/

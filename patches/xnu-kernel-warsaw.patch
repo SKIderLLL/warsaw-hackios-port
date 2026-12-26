@@ -1,0 +1,70 @@
+﻿From 4fd323cfc43d374cffbfae4c28a36702fd986012 Mon Sep 17 00:00:00 2001
+From: warsaw-port <warsaw-port@local>
+Date: Sat, 26 Dec 2026 13:55:57 +0800
+Subject: [PATCH] warsaw: add warsaw.conf and WARSAW_PANEL 1280x2772 loader
+ fallback
+
+---
+ common/devices/warsaw.conf        | 25 +++++++++++++++++++++++++
+ xnuloader/loader_06_usb_entry.inc |  8 +++++++-
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+ create mode 100644 common/devices/warsaw.conf
+
+diff --git a/common/devices/warsaw.conf b/common/devices/warsaw.conf
+new file mode 100644
+index 0000000..33e6673
+--- /dev/null
++++ b/common/devices/warsaw.conf
+@@ -0,0 +1,25 @@
++# Device profile: sourced by common/build.sh and common/run.sh.
++# REDMI K90 Ultra (warsaw / M332BF, SM8750, P12X 1280x2772 DSC cmd panel).
++
++NAME="REDMI K90 Ultra (warsaw)"
++KIND=phone                      # phone | qemu
++SOC="Qualcomm SM8750 (Snapdragon 8 Elite)"
++
++# --- boot chain (phones) ---------------------------------------------------------------------------
++UEFI_TARGET=warsaw
++UEFI_FD=                        # empty: Mu-Silicium/Build/warsawPkg/<mode>_CLANGPDB/FV/SILICIUM_UEFI.fd
++DTB=                            # empty: Mu-Silicium/Resources/DTBs/warsaw.dtb
++FD_BASE=0xA7100000              # SM8750 UEFI load region (matches Resources/Configs/warsaw.toml + MemoryMapLib)
++FD_SIZE=0x300000
++PAYLOAD_BASE=0xEB700000         # free RAM in the SM8750 memory map (same as annibale)
++PAYLOAD_CAP=0x08000000          # strict BootShim/mkxnuimg container cap (128 MiB)
++
++# --- kernel and loader -----------------------------------------------------------------------------
++FB_BASE=0x00000000              # GOP-less fallback uses splash_region 0xFC800000 (1280x2772, stride 5120)
++LOADER_CFLAGS="-DDIRECT_PHONE_PLAT -DWARSAW_PANEL"
++
++# --- what the run needs ----------------------------------------------------------------------------
++BOOTARGS="touchscreen=2 cpus=8"   # 2 = Goodix SPI path (warsaw: max 127999 x 277199, queried from chip)
++DEFAULT_SECS=900
++USERLAND_VARS=""
++FIRMWARE=""
+diff --git a/xnuloader/loader_06_usb_entry.inc b/xnuloader/loader_06_usb_entry.inc
+index 2885bc7..8765978 100644
+--- a/xnuloader/loader_06_usb_entry.inc
++++ b/xnuloader/loader_06_usb_entry.inc
+@@ -1112,12 +1112,18 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
+ 		GOP = NULL;                     /* no display (QEMU without -device ramfb) */
+ #ifdef DIRECT_PHONE_PLAT
+-		/* A phone build selects annibale even without GOP (splash_region 0xfc800000+0x2b00000, P11 1156x2510). */
++		/* A phone build selects annibale even without GOP (splash_region 0xfc800000+0x2b00000). */
+ 		PLAT = &platform_annibale;
+ 		SCREEN.base = platform_annibale.fb_base;
++#ifdef WARSAW_PANEL
++		SCREEN.width = 1280;
++		SCREEN.height = 2772;
++		SCREEN.stride = 1280 * 4;
++#else
+ 		SCREEN.width = 1156;
+ 		SCREEN.height = 2510;
+ 		SCREEN.stride = 1156 * 4;
++#endif
+ 		print("display assumed at %x: LK splash region\n", SCREEN.base);
+ #endif
+ 	} else {
+-- 
+2.55.0.windows.3
+
