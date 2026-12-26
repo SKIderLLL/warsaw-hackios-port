@@ -8,6 +8,9 @@ extdeps/
 
 # Local virtual environments & build outputs
 .venv-uefi/
+ipsw/
+*.dmg
+*.aea
 out/
 build/
 Build/
