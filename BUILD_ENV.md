@@ -149,7 +149,35 @@ fastboot boot G:\IOS\warsaw-port\src\hackios-xnu-kernel\out\loader-shell.img
 
 ---
 
-## 5. What Still Needs macOS + Xcode
+## 5. Verified WSL2 Build Setup & Artifacts (Milestone)
+
+The UEFI firmware and `xnuloader` images for `warsaw` have been built successfully using **WSL2 Ubuntu 24.04** installed on `G:\wsl\ubuntu-24.04`.
+
+### Setup That Succeeded
+
+- **WSL2 distro location:** `G:\wsl\ubuntu-24.04` (Ubuntu 24.04, keeping `C:` free).
+- **Package mirrors:** Tsinghua mirrors configured for both `apt` (`mirrors.tuna.tsinghua.edu.cn`) and `pip` (`pypi.tuna.tsinghua.edu.cn`).
+- **Python virtualenv:** `/root/.venv-uefi` inside WSL2 (used instead of `--break-system-packages` to avoid the Debian `rich 13.7.1` conflict).
+- **Native ext4 build tree:** Built `hackios-mu-silicium` at `/root/build/hackios-mu-silicium` on native WSL2 ext4 rather than `/mnt/g/...` to avoid 9p `git diff` stalls during EDK2/Mu build steps.
+- **External dependencies fetched via Windows proxy (`127.0.0.1:7890`):**
+  - `Mu-Basetools` (`basetools.tar.gz`) — SHA-256: `A866E053855511985D1D73987024948C04ADD218530015B8E3C7AF5B0996F6F4`
+  - `OneCrypto-Accelerated.zip` — SHA-256: `C42F8D950B5546A062E3C652F3A23C4D12BBFA8A40D967A02367C5D614763661`
+  - `Mu_Basecore` nested submodules: `mipisyst`, `libfdt`, `brotli`, `libspdm`, `oniguruma`
+
+*(Downloaded large archives are stored under `extdeps/`, which is excluded from git via `.gitignore`.)*
+
+### Verified Build Artifacts
+
+| Artifact | Size | SHA-256 |
+|---|---|---|
+| `SILICIUM_UEFI.fd` | 3.0 MiB | `4547afafc75b5c7b72d4ae0ed1bad3170c2778e208b367e52436586fea496760` |
+| `loader-phone.efi` | 158 KiB | — |
+| `loader-payload.bin` | 161,928 B | `0188dd93bd410ab3ff07ec1606c43a3753b08ae17d462148926c7dd2c959d2ee` |
+| `loader-shell.img` | 2,181,120 B | `934c18809b86109bf71f9c0215eab82f43fade706c6016c1edb83adb3fd21876` |
+
+---
+
+## 6. What Still Needs macOS + Xcode
 
 - XNU 12377 kernel compilation (including `ath12k.o`)
 - arm64e iOS 26 userland, Metal/AIR shaders, and signing

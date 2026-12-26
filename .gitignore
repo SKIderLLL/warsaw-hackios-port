@@ -1,6 +1,7 @@
 # Large raw partition backups & vendor firmware (keep local only)
 backup/
 fw/
+extdeps/
 *.img
 *.img.gz
 *.part
