@@ -18,21 +18,30 @@ SIZE = 11481186987
 PROXY = "http://127.0.0.1:7890"
 TOOLS = r"g:\IOS\hackios-redmi-k90-annibale-0.3.4\tools\ipsw"
 OUT_DIR = r"g:\IOS\warsaw-port\ipsw"
-THREADS = 8
-CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB
+THREADS = 6
+CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB
 os.makedirs(OUT_DIR, exist_ok=True)
 
 direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": PROXY, "https": PROXY}))
 
 
-def http_range(start: int, end: int, timeout: int = 30) -> bytes:
-    req = urllib.request.Request(URL, headers={"Range": f"bytes={start}-{end}"})
-    with direct_opener.open(req, timeout=timeout) as r:
-        data = r.read()
+def http_range(start: int, end: int, timeout: int = 30, allow_proxy_fallback: bool = True) -> bytes:
     expected = end - start + 1
-    if len(data) != expected:
-        raise IOError(f"short read {len(data)} != {expected}")
-    return data
+    last_err = None
+    openers = [direct_opener, direct_opener] + ([proxy_opener] if allow_proxy_fallback else [])
+    for op in openers:
+        try:
+            req = urllib.request.Request(URL, headers={"Range": f"bytes={start}-{end}"})
+            with op.open(req, timeout=timeout) as r:
+                data = r.read()
+            if len(data) != expected:
+                raise IOError(f"short read {len(data)} != {expected}")
+            return data
+        except Exception as e:
+            last_err = e
+            time.sleep(1)
+    raise last_err
 
 
 def zip64_directory():
