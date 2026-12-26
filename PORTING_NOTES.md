@@ -25,12 +25,18 @@
 
 - `gen80000_zap.mbn`（12,088 B）
 - `vpu35_4v.mbn`（2,413,256 B）
+- `wifi-mac.txt`（`5a:19:5d:71:c7:62`）
+- `bluetooth_b.img`（8,388,608 B，SHA-256 `54a2fe4431032b6fd8b2d7883b93fc779f40ad1e84d2a54c2790544180db0ab1`）
+- `modem_b.img`（211,812,352 B，SHA-256 `fb3c71d69c324eb8ccab43eb0541de461a6c36a09b15b0e8690b871a6f227707`）
 - `camera/com.qti.sensormodule.warsaw_ofilm_ovx8000_wide_i.bin`
 - `camera/com.qti.sensormodule.warsaw_sunny_ov20b40_front_i.bin`
 - `camera/com.qti.sensormodule.warsaw_sunny_ov08f10_ultra_i.bin`
 - `camera/com.qti.tuned.warsaw_{ofilm_ovx8000_wide,sunny_ov20b40_front,sunny_ov08f10_ultra}_i.bin`
 
-> 尚未提取：`modem_a` / `bluetooth_a`（WCN7850 Wi-Fi/BT 固件，后续移植阶段再按需只读拉取）以及 `boot_a`（当前仅核验了 `ANDROID!` 魔数）。
+> 挖孔与亮度实测（`dumpsys display` + `warsaw-live.dtb`）：
+> - 挖孔矩形：`Rect(605, 0 - 675, 152)`（1280×2772，居中宽 70 px），四角圆角半径 `158` px。
+> - 亮度：`mi,max-brightness-normal = 6750`（`0x1a5e`，与 `annibale` **完全一致**，切勿改成 `0x3fff`），`qcom,mdss-brightness-init-level = 938`（`0x3aa`）。
+> - `modem_b` / `bluetooth_b` 已只读提取完成；`boot_a` 仍仅核验了 `ANDROID!` 魔数。
 
 ## 2. 硬件资源核验结论（`warsaw-live.dtb` vs `annibale`）
 

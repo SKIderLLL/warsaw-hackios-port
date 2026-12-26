@@ -57,21 +57,21 @@ Scoped strictly to `warsaw`; `annibale` remains unmodified and buildable.
   - `LOADER_CFLAGS="-DDIRECT_PHONE_PLAT -DWARSAW_PANEL"`.
 - Edited `xnuloader/loader_06_usb_entry.inc`:
   - Guarded GOP-less fallback dimensions with `#ifdef WARSAW_PANEL` → `1280 × 2772`, `stride = 1280 * 4` (`5120`); default stays `1156 × 2510`.
+- Edited `xnuloader/loader_06a_screen_ui.inc`:
+  - Guarded top pill label with `#ifdef WARSAW_PANEL` → `"USB Fastboot  -  warsaw"`.
+- Edited `xnu/files/iokit/Kernel/MiniFramebufferDCS.inc`:
+  - Verified `DCS_PANEL_MAX = 0x1a5eu` (`6750`) matches `warsaw` `mi,max-brightness-normal = 6750` (do NOT raise to `0x3fff`, which is HBM). Guarded `DCS_TEST_LEVEL = 0x3aau` (`938`) under `#ifdef WARSAW_PANEL`.
+- Edited `xnu/files/iokit/Kernel/MiniFramebufferIsland.h`:
+  - Guarded `FB_ISLAND_HOLE_PANEL_WIDTH/HEIGHT` (`1280u × 2772u`) and measured `dumpsys display` cutout `Rect(605, 0 - 675, 152)` under `#ifdef WARSAW_PANEL`.
+- Edited `xnu/files/bsd/sys/annibale_fp.h`:
+  - Guarded `ANNIBALE_FP_PANEL_W/H` (`1280u × 2772u`) under `#ifdef WARSAW_PANEL` (FOD box coordinates still pending on-device `TEAV` calibration).
 
-### Audited / Deferred for macOS Kernel Build (not edited yet)
-All `annibale` display/touch constants located in `xnu/`:
-1. **Backlight max**: `xnu/files/iokit/Kernel/MiniFramebufferDCS.inc:98`
-   - `DCS_PANEL_MAX` is `0x1a5eu` on `annibale`; `warsaw` live DT reports `bl-max = 0x3fff`.
-2. **DPU dual-LM scaling / direct scanout**:
-   - `xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc`: currently assumes `603+603 → 578+578` (`1156×2510`); for `warsaw` update destination split to `640+640` (`1280×2772`) and boot 1:1 snapshot restore dimensions.
-   - `xnu/files/iokit/Kernel/MiniFramebufferDirect.inc`: comment references `1206×2622 → 1156×2510`; `FBD_IOVA_SLOT = 0x1000000u` (16 MiB) is large enough for `1280×2772×4` (~13.5 MiB) and `1206×2622×4`.
-3. **Dynamic Island / camera cutout**: `xnu/files/iokit/Kernel/MiniFramebufferIsland.h:61-62`
-   - `FB_ISLAND_HOLE_PANEL_WIDTH` (`1156u` → `1280u`), `FB_ISLAND_HOLE_PANEL_HEIGHT` (`2510u` → `2772u`).
-4. **FOD target box**: `xnu/files/bsd/sys/annibale_fp.h:19-20`
-   - `ANNIBALE_FP_PANEL_W` (`1156u` → `1280u`), `ANNIBALE_FP_PANEL_H` (`2510u` → `2772u`); target box needs recalibration on device.
-5. **Goodix touch**: `xnu/files/bsd/dev/annibale/annibale_goodix.c:62,186-190,330-331`
-   - Default fallback is `10800 × 24000`, but the driver **queries `max_x`/`max_y` from the chip** at init and normalizes to `0..65535`. Verify log reports `127999 × 277199` (or `128000 × 277200`) on first kernel boot.
-6. **Loader UI / label / tests (optional polish)**:
-   - `xnuloader/loader_06a_screen_ui.inc:189,228`: displays `"USB Fastboot  -  annibale"`.
-   - `xnuloader/test_boot_safety.py:214-226`: hardcoded `1156 × 2510` test buffer.
-   - `mkxnuimg.py`: already fully parameterized via `UEFI_TARGET`, `FD_BASE`, `FD_SIZE`, `PAYLOAD_BASE`, `PAYLOAD_CAP`, `DTB` — no edits required.
+### Verified Dynamic (No Code Edit Needed)
+- `xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc`: reads `dst_w[0]`, `dst_w[1]`, `dst_h` dynamically from boot DPU registers (`640+640 × 2772` on `warsaw`).
+- `xnu/files/bsd/dev/annibale/annibale_goodix.c`: queries `max_x`/`max_y` dynamically from the Goodix chip description and normalizes to `0..65535`.
+- `mkxnuimg.py`: already fully parameterized via env vars.
+
+### Remaining / Deferred for On-Device Verification
+1. **FOD target box calibration**: `ANNIBALE_FP_FOD_{X0,Y0,X1,Y1}` in `xnu/files/bsd/sys/annibale_fp.h` still holds `annibale` coordinates.
+2. **`xnuloader/test_boot_safety.py`**: unit test still uses hardcoded `1156 × 2510` buffer (optional).
+3. **Camera tuning / `assemble.py`**: `warsaw` uses `warsaw_ofilm_ovx8000_wide_i.bin`, `warsaw_sunny_ov20b40_front_i.bin`, and `warsaw_sunny_ov08f10_ultra_i.bin`.
