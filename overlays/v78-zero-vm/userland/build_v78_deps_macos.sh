@@ -192,9 +192,25 @@ if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || [ "${FORCE_REBUILD:-0}" =
     -DUNICORN_BUILD_TESTS=OFF \
     -DUNICORN_INSTALL=OFF
   cmake --build "$UC_BUILD" --target unicorn -j "$JOBS"
-  UC_LIB="$(find "$UC_BUILD" -maxdepth 2 \( -name 'libunicorn.a' -o -name 'libunicorn-static.a' \) | head -n 1)"
-  test -n "$UC_LIB" || { echo "ERROR: libunicorn*.a not found under $UC_BUILD" >&2; exit 1; }
-  cp -f "$UC_LIB" "$OUT_DIR/arm64/lib/libunicorn_arm64.a"
+  UC_ARCHIVES=()
+  for a in "$UC_BUILD"/libunicorn-static.a "$UC_BUILD"/libunicorn-common.a "$UC_BUILD"/libaarch64-softmmu.a; do
+    if [ -s "$a" ]; then
+      UC_ARCHIVES+=("$a")
+    fi
+  done
+  if [ "${#UC_ARCHIVES[@]}" -gt 0 ]; then
+    /usr/bin/libtool -static -o "$OUT_DIR/arm64/lib/libunicorn_arm64.a" "${UC_ARCHIVES[@]}"
+  elif [ -s "$UC_BUILD/libunicorn.a" ]; then
+    cp -f "$UC_BUILD/libunicorn.a" "$OUT_DIR/arm64/lib/libunicorn_arm64.a"
+  else
+    echo "ERROR: Unicorn static archives not found under $UC_BUILD" >&2
+    ls -la "$UC_BUILD" >&2
+    exit 1
+  fi
+  test "$(wc -c < "$OUT_DIR/arm64/lib/libunicorn_arm64.a")" -gt 1048576 || {
+    echo "ERROR: libunicorn_arm64.a is unexpectedly small ($(wc -c < "$OUT_DIR/arm64/lib/libunicorn_arm64.a") B)" >&2
+    exit 1
+  }
 fi
 cp -rf "$UC_SRC/include/unicorn" "$OUT_DIR/arm64/include/"
 "$LIPO" -info "$OUT_DIR/arm64/lib/libunicorn_arm64.a" | grep -q "architecture: arm64$"

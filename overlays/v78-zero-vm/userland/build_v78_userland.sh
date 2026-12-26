@@ -44,7 +44,7 @@ echo "=== Building warsaw-port v78 zero-VM userland (iOS ${IOS_MIN}) ==="
 
 # 1. arm64e libredwood26_fp.dylib (installd / FileProvider / DocumentManager)
 "$CC" -arch arm64e -isysroot "$SDK" "-miphoneos-version-min=${IOS_MIN}" \
-  -Os -dynamiclib -Wall -Wextra -Werror \
+  -Os -dynamiclib -Wall -Wextra -Werror -Wno-error=unused-function \
   -install_name /annibale/lib/libredwood26_fp.dylib \
   -lobjc \
   "$USR/inject_fp26.c" -o "$OUT/libredwood26_fp.dylib"
@@ -55,7 +55,7 @@ echo "  [1/6] libredwood26_fp.dylib OK"
 
 # 2. arm64e libredwood26_store.dylib (App Store Variant B + w58l + GSA/iCloud + APNs P12)
 "$CC" -arch arm64e -isysroot "$SDK" "-miphoneos-version-min=${IOS_MIN}" \
-  -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra -Werror \
+  -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra -Werror -Wno-error=unused-function \
   -install_name /annibale/lib/libredwood26_store.dylib \
   -I"$USR" \
   -framework Foundation -framework CoreFoundation -framework Security -lobjc \
@@ -67,7 +67,7 @@ echo "  [2/6] libredwood26_store.dylib OK"
 
 # 3. arm64e redwood_fpdec (pure C FairPlay /dev/hakios_fp page-table registrar)
 "$CC" -arch arm64e -isysroot "$SDK" "-miphoneos-version-min=${IOS_MIN}" \
-  -Os -Wall -Wextra -Werror \
+  -Os -Wall -Wextra -Werror -Wno-error=unused-function \
   -I"$USR" \
   "$USR/redwood_fpdec.c" -o "$OUT/redwood_fpdec"
 "$CODESIGN" -f -s - "$OUT/redwood_fpdec"
@@ -77,7 +77,7 @@ echo "  [3/6] redwood_fpdec OK"
 
 # 4. arm64e warsaw_v78_ctl (pure C controller CLI)
 "$CC" -arch arm64e -isysroot "$SDK" "-miphoneos-version-min=${IOS_MIN}" \
-  -Os -Wall -Wextra -Werror \
+  -Os -Wall -Wextra -Werror -Wno-error=unused-function \
   -I"$USR" \
   "$USR/warsaw_v78_ctl.c" -o "$OUT/warsaw_v78_ctl"
 "$CODESIGN" -f -s - "$OUT/warsaw_v78_ctl"
@@ -86,7 +86,7 @@ echo "  [4/6] warsaw_v78_ctl OK"
 
 # 5. arm64e redwood_anisetted (Anisette v3 + zero-VM fp_enroll + kqueue fpdec)
 "$CXX" -arch arm64e -isysroot "$SDK" "-miphoneos-version-min=${IOS_MIN}" \
-  -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
+  -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror -Wno-error=unused-function \
   -DRW_FPDEC_BIN_DEFAULT='"/annibale/bin/redwood_fpdec"' \
   -I"$USR" \
   -I"$DEPS_DIR/apple-auth/include" \
@@ -106,7 +106,7 @@ echo "  [5/6] redwood_anisetted OK"
 # 6. pure arm64 (non-PAC) redwood_nacd (zero-VM Unicorn W^X NAC + APNs auto-minter)
 NAC_IOSSTORE_CPP="$DEPS_DIR/arm64/iOSStore/app/src/main/cpp"
 "$CXX" -target "arm64-apple-ios${IOS_MIN}" -isysroot "$SDK" \
-  -std=c++20 -O2 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations \
+  -std=c++20 -O2 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations -Wno-error=unused-function \
   -I"$USR" \
   -I"$NAC_IOSSTORE_CPP" \
   -isystem "$DEPS_DIR/arm64/include" \

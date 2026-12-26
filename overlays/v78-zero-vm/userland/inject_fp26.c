@@ -315,7 +315,7 @@ rw_fp_spoof_statfs_apfs(char *dst_fstype, size_t dst_cap)
 	memcpy(dst_fstype, "apfs", 5u);
 }
 
-static inline unsigned int
+static inline __attribute__((unused)) unsigned int
 rw_fp_select_volume_role(const char *fstype, const char *mnton, unsigned int fallback_role)
 {
 	if (rw_fp_is_hfs_private_var(fstype, mnton)) {
