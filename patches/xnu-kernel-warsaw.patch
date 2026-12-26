@@ -1,7 +1,7 @@
 From 4fd323cfc43d374cffbfae4c28a36702fd986012 Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 13:55:57 +0800
-Subject: [PATCH 1/4] warsaw: add warsaw.conf and WARSAW_PANEL 1280x2772 loader
+Subject: [PATCH 1/5] warsaw: add warsaw.conf and WARSAW_PANEL 1280x2772 loader
  fallback
 
 ---
@@ -72,7 +72,7 @@ index 2885bc7..8765978 100644
 From a1027c61fe38526eb77758abde0b6691231ae793 Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 14:23:21 +0800
-Subject: [PATCH 2/4] warsaw: guard DCS init level, measured camera cutout, FP
+Subject: [PATCH 2/5] warsaw: guard DCS init level, measured camera cutout, FP
  panel dims, and loader UI label
 
 ---
@@ -185,7 +185,7 @@ index a1a65cc..394a906 100644
 From afe6ee4f10ae0ba717b556e76b7bc6843cdeff6a Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 14:49:19 +0800
-Subject: [PATCH 3/4] warsaw: fix PAYLOAD_BASE to 0xF0000000 matching
+Subject: [PATCH 3/5] warsaw: fix PAYLOAD_BASE to 0xF0000000 matching
  MemoryMapLib.c
 
 ---
@@ -214,7 +214,7 @@ index 33e6673..4d397ae 100644
 From 0dc4f169f59695b49bfeed759726d2f24588e1e1 Mon Sep 17 00:00:00 2001
 From: warsaw-port <warsaw-port@local>
 Date: Sat, 26 Dec 2026 17:08:16 +0800
-Subject: [PATCH 4/4] minicrypto: keep sha512 compression loop inside a single
+Subject: [PATCH 4/5] minicrypto: keep sha512 compression loop inside a single
  asm block
 
 ---
@@ -365,6 +365,75 @@ index 692208b..5b21d95 100644
  	}
  }
  
+-- 
+2.55.0.windows.3
+
+
+From 41f0778b36003de7c51be3593b8fcc30516d86be Mon Sep 17 00:00:00 2001
+From: warsaw-port <warsaw-port@local>
+Date: Sat, 26 Dec 2026 18:15:21 +0800
+Subject: [PATCH 5/5] goodix: log raw reports/rest transitions and poll when
+ INT stays low
+
+---
+ xnu/files/bsd/dev/annibale/annibale_goodix.c | 23 ++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/xnu/files/bsd/dev/annibale/annibale_goodix.c b/xnu/files/bsd/dev/annibale/annibale_goodix.c
+index 2368faf..11fe030 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_goodix.c
++++ b/xnu/files/bsd/dev/annibale/annibale_goodix.c
+@@ -393,7 +393,19 @@ goodix_poll(void)
+ 	    !goodix_read(touch_address + 8, report + 8, 8 * count + 2)) {
+ 		return;
+ 	}
+-	goodix_write(touch_address, &zero, 1);
++	/* The chip's report is kept at touch_address until cleared with a zero byte. */
++	uint32_t int_before = gpio_get(PIN_INT);
++	bool cleared = goodix_write(touch_address, &zero, 1);
++	static unsigned raw_shown;
++	if (raw_shown < 20) {
++		raw_shown++;
++		printf("goodix: raw#%u int=%u->%u clr=%u hdr=%02x %02x %02x %02x %02x %02x %02x %02x "
++		    "t0=%02x %02x %02x %02x %02x %02x %02x %02x t1=%02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    raw_shown, int_before, gpio_get(PIN_INT), cleared,
++		    report[0], report[1], report[2], report[3], report[4], report[5], report[6], report[7],
++		    report[8], report[9], report[10], report[11], report[12], report[13], report[14], report[15],
++		    report[16], report[17], report[18], report[19], report[20], report[21], report[22], report[23]);
++	}
+ 	if (!goodix_checksum_ok(report, 8)) {
+ 		seen.bad++;
+ 		if (bad++ < 8) {
+@@ -762,8 +774,10 @@ goodix_rest(void)
+ 				touch_reset();
+ 			}
+ 			now = mode;
+-			if (!(mode == ANNIBALE_TOUCH_MODE_TAP ? goodix_command(GOODIX_CMD_GESTURE, GOODIX_ONLY_SINGLE_TAP, 2) :
+-			    goodix_command(GOODIX_CMD_SLEEP, 0, 0))) {
++			bool ok = mode == ANNIBALE_TOUCH_MODE_TAP ? goodix_command(GOODIX_CMD_GESTURE, GOODIX_ONLY_SINGLE_TAP, 2) :
++			    goodix_command(GOODIX_CMD_SLEEP, 0, 0);
++			printf("goodix: rest enter mode=%#x ack=%u wakes=%u int=%u\n", mode, ok, wakes, gpio_get(PIN_INT));
++			if (!ok) {
+ 				printf("goodix: rest %#x was not acknowledged\n", mode);
+ 			}
+ 		}
+@@ -780,6 +794,7 @@ goodix_rest(void)
+ 			annibale_touch_post(ANNIBALE_TOUCH_UP, 0, 32768, 32768);
+ 		}
+ 	}
++	printf("goodix: rest exit -> ON (resets chip)\n");
+ 	touch_reset();
+ 	if (!goodix_start()) {
+ 		printf("goodix: coordinate mode was not acknowledged after a rest\n");
+@@ -882,7 +897,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
+ 			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0,
+ 			    sched.active_us, sched.idle_us, report_rate);
+ 		}
+-		if (int_wakes && answered != 0) {       /* (trusted once it has brought a report) */
++		if (int_wakes && answered != 0 && gpio_get(PIN_INT)) {       /* (trusted once it has brought a report and line returned high) */
+ 			uint32_t ms = goodix_any_contact_down() ? GOODIX_FALLBACK_US / 1000u : GOODIX_RESTING_MS;
+ 
+ 			int_wait(answered, ANNIBALE_TOUCH_MODE_ON, annibale_rest_deadline(ms, ms));
 -- 
 2.55.0.windows.3
 
