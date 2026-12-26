@@ -80,6 +80,15 @@
 3. **克隆 `hackios-xnu-kernel`（`k90-port` 分支）**，适配 `xnuloader` 帧缓冲 `1280×2772`（stride `5120`），用 clang/llvm-objcopy 打包出 `warsaw` 专属 `loader-shell.img`。
 4. 先在 LK fastboot 执行 `fastboot getvar unlocked` 核实解锁状态，再用 **`fastboot boot loader-shell.img`** 纯内存临时启动，确认开机菜单能正常亮屏显示（不写手机任何分区）。
 
+### 已验证的真机里程碑（2026-12-26）
+
+- **真实解锁状态**：LK Fastboot 返回 `unlocked: yes`、`current-slot: b`、`product: warsaw`
+- **纯内存临时启动成功**（**未写入手机任何分区**）：
+  - `loader-shell-v2.img`（`FD_BASE=0xA7100000`, `FD_SIZE=0x300000`, `PAYLOAD_BASE=0xF0000000`, `PAYLOAD_CAP=0x03700000`，SHA-256：`12eedd072f399be30651aace55e2090d07750ac7c46ce908359e0fab9b8d40b7`）
+  - 14 秒后 USB 成功枚举 **`xnuloader`**（`version-bootloader: a1027c61fe38-warsaw`，`build-id: a1027c61fe38526eb77758abde0b6691231ae793`，`version: 0.5`）
+  - 手机屏幕**正常亮起并显示 `HACKIOS K90 BOOT MENU`**
+- **关键坑记录**：`MemoryMapLib.c` 中的 `XNU_Payload` 保留区为 `[0xF0000000, 0xF3800000)`；使用 `0xEB700000` 会导致 `XnuLoader` 读不到载荷并触发 `PSCI SYSTEM_RESET` 回到 Android。已同步修正 `common/devices/warsaw.conf`。
+
 ### 仍需 macOS + Xcode 的环节
 
 - 编译 XNU 12377 内核（含 `ath12k.o`）
