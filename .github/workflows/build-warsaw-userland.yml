@@ -13,6 +13,11 @@ on:
         type: string
         required: false
         default: "k90-port"
+      enable_v78_zero_vm:
+        description: "Build and stage v78 zero-VM Apple ID / App Store / iCloud / APNs userland stack"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -45,7 +50,7 @@ jobs:
       - name: Install Homebrew tools & Python deps
         run: |
           brew update
-          brew install sevenzip llvm lld go || true
+          brew install sevenzip llvm lld go cmake ninja || true
           python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
           7zz | head -n 2
 
@@ -119,6 +124,28 @@ jobs:
           mkdir -p "$RUNNER_TEMP/artifacts"
           IOS=../ios26 COMPILE_ONLY=1 SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/userland-build.log"
           ls -lh root/
+
+      - name: Cache v78 zero-VM static deps (apple-auth, mbedtls, unicorn, iOSStore)
+        if: ${{ !inputs.skip_ipsw_extract && inputs.enable_v78_zero_vm }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/v78-deps
+          key: v78-deps-macos15-aa98c862f-mb107ea89-uc211-is9883225-${{ hashFiles('overlays/v78-zero-vm/userland/build_v78_deps_macos.sh') }}
+
+      - name: Build & stage v78 zero-VM userland stack into root/
+        if: ${{ !inputs.skip_ipsw_extract && inputs.enable_v78_zero_vm }}
+        run: |
+          set -euo pipefail
+          chmod +x "$GITHUB_WORKSPACE/overlays/v78-zero-vm/userland/"*.sh
+          OUT_DIR="$RUNNER_TEMP/v78-deps" \
+            bash "$GITHUB_WORKSPACE/overlays/v78-zero-vm/userland/build_v78_deps_macos.sh" \
+            2>&1 | tee "$RUNNER_TEMP/artifacts/v78-deps-build.log"
+          bash "$GITHUB_WORKSPACE/overlays/v78-zero-vm/userland/build_v78_userland.sh" \
+            "$RUNNER_TEMP/ws/hackios-xnu-userland/userland/root" \
+            "$RUNNER_TEMP/v78-deps" \
+            "$RUNNER_TEMP/ws/hackios-xnu-userland/ios26/rootfs" \
+            2>&1 | tee "$RUNNER_TEMP/artifacts/v78-userland-build.log"
+          ls -lh "$RUNNER_TEMP/ws/hackios-xnu-userland/userland/root/bin/" "$RUNNER_TEMP/ws/hackios-xnu-userland/userland/root/lib/"
 
       - name: Build flashboot.apfs (FLASHBOOT=1 FLASHBOOT_ONLY=1 CRYPTEXES=flash)
         if: ${{ !inputs.skip_ipsw_extract }}

@@ -21,6 +21,11 @@ on:
         type: string
         required: false
         default: "k90-port"
+      enable_v78_zero_vm:
+        description: "Apply v78 zero-VM Apple ID / App Store / iCloud / APNs kernel overlay"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -112,6 +117,13 @@ jobs:
           if [ -f xnu26/apply.sh ]; then
             bash xnu26/apply.sh 2>&1 | tee out/xnu26-apply.log
           fi
+
+      - name: Apply v78 zero-VM kernel overlay (/dev/hakios_fp + App Store parity)
+        if: inputs.build_target == 'loader-and-kernel' && inputs.enable_v78_zero_vm
+        run: |
+          cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          source xnu26/env-macos.sh
+          python3 "$GITHUB_WORKSPACE/overlays/v78-zero-vm/kernel/apply_kernel_v78.py" "$XNU26_SRC" "$PWD" 2>&1 | tee out/v78-kernel-overlay.log
 
       - name: Build XNU 12377 kernel (with WARSAW_PANEL)
         if: inputs.build_target == 'loader-and-kernel'
