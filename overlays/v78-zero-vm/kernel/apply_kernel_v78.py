@@ -86,11 +86,19 @@ def patch_vm_apple_protect(xnu_src: pathlib.Path) -> None:
 
 def patch_miniamfi_entitlements(xnu_src: pathlib.Path, kernel_repo: pathlib.Path | None = None) -> None:
     p = xnu_src / "libkern/amfi/miniamfi_entitlements.cpp"
-    if "miniamfi_copy_teamid" in p.read_text(encoding="utf-8"):
+    text = p.read_text(encoding="utf-8")
+    changed = False
+    if "#include <sys/errno.h>" not in text:
+        inc_old = "#include <string.h>\n"
+        if text.count(inc_old) != 1:
+            raise RuntimeError("anchor not found for #include <sys/errno.h>")
+        text = text.replace(inc_old, "#include <sys/errno.h>\n#include <string.h>\n", 1)
+        changed = True
+        print("  [ok]   libkern/amfi/miniamfi_entitlements.cpp: add #include <sys/errno.h>")
+
+    if "miniamfi_copy_teamid" in text:
         print("  [skip] libkern/amfi/miniamfi_entitlements.cpp: miniamfi_copy_teamid (already applied)")
     else:
-        text = p.read_text(encoding="utf-8")
-
         decl_old = 'bool miniamfi_entitlement_present(struct proc *proc, const char *name);\n'
         decl_new = (
             'bool miniamfi_entitlement_present(struct proc *proc, const char *name);\n'
@@ -134,8 +142,12 @@ miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size)
 \treturn ok ? 0 : ENOENT;
 }
 """
-        p.write_text(text + impl, encoding="utf-8")
+        text = text + impl
+        changed = True
         print("  [ok]   libkern/amfi/miniamfi_entitlements.cpp: add miniamfi_copy_teamid")
+
+    if changed:
+        p.write_text(text, encoding="utf-8")
 
     # Keep xnu/files/ in sync so build-macos.sh does not overwrite miniamfi_entitlements.cpp.
     if kernel_repo is not None:
