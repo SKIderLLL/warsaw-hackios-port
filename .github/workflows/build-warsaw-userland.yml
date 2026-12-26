@@ -62,6 +62,18 @@ jobs:
           git clone --depth 1 --branch "${{ inputs.userland_branch }}" https://github.com/iola1999/hackios-xnu-userland.git hackios-xnu-userland
           git clone --depth 1 --branch k90-port https://github.com/iola1999/hackios-xnu-kernel.git hackios-xnu-kernel
           git clone --depth 1 --branch k90-port https://github.com/iola1999/TrollStore.git TrollStore
+          # macOS 15 Xcode's ld/tapi does not recognize arm64e.x1-ios in .tbd stubs
+          python3 -c '
+          import pathlib
+          n = 0
+          for p in pathlib.Path("TrollStore").rglob("*.tbd"):
+              s = p.read_text(encoding="utf-8")
+              s2 = s.replace(", arm64e.x1-ios", "").replace("arm64e.x1-ios, ", "").replace("arm64e.x1-ios", "")
+              if s2 != s:
+                  p.write_text(s2, encoding="utf-8")
+                  n += 1
+          print(f"Stripped arm64e.x1-ios from {n} TrollStore .tbd file(s)")
+          '
           git -C hackios-xnu-userland log --oneline -n 3
           git -C TrollStore log --oneline -n 3
           ls -la TrollStore/build_k90.sh top/tools/ipsw/
