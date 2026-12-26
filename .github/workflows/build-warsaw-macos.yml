@@ -1,0 +1,163 @@
+name: Build warsaw XNU Kernel & Loader (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_target:
+        description: "What to build"
+        type: choice
+        required: true
+        default: "loader-and-kernel"
+        options:
+          - "loader-only"
+          - "loader-and-kernel"
+      no_wifi:
+        description: "Set NO_WIFI=1 to skip ath12k.o (faster smoke test)"
+        type: boolean
+        required: false
+        default: false
+      kernel_branch:
+        description: "Upstream hackios-xnu-kernel branch to patch"
+        type: string
+        required: false
+        default: "k90-port"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warsaw-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-warsaw:
+    name: Build on macOS 15 (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    env:
+      UEFI_TARGET: warsaw
+      FD_BASE: "0xA7100000"
+      FD_SIZE: "0x300000"
+      PAYLOAD_BASE: "0xF0000000"
+      PAYLOAD_CAP: "0x03700000"
+      LOADER_EXTRA_CFLAGS: "-DDIRECT_PHONE_PLAT -DWARSAW_PANEL"
+
+    steps:
+      - name: Checkout warsaw-port (patches, dtb, docs only — no private fw/backup)
+        uses: actions/checkout@v4
+
+      - name: Free disk space on macOS runner
+        run: |
+          df -h
+          echo "Removing unused large preinstalled SDKs/caches..."
+          sudo rm -rf /usr/local/share/android-sdk /Users/runner/Library/Android/sdk 2>/dev/null || true
+          sudo rm -rf /usr/local/share/dotnet 2>/dev/null || true
+          xcrun simctl delete all 2>/dev/null || true
+          brew cleanup --prune=all 2>/dev/null || true
+          df -h
+
+      - name: Show Xcode & system info
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Install Homebrew build tools
+        run: |
+          brew update
+          brew install llvm sevenzip || true
+          python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+
+      - name: Clone hackios-xnu-kernel and apply warsaw patch
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          git clone --depth 1 --branch "${{ inputs.kernel_branch }}" \
+            https://github.com/iola1999/hackios-xnu-kernel.git \
+            "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          git checkout -B warsaw-port
+          # Apply our complete 3-commit patch (4fd323cf, a1027c61, afe6ee4f)
+          git -c user.name="warsaw-ci" -c user.email="warsaw-ci@local" \
+            am "$GITHUB_WORKSPACE/patches/xnu-kernel-warsaw.patch"
+          git log --oneline -n 5
+
+      - name: Build xnuloader (loader-phone.efi + loader-payload.bin)
+        run: |
+          cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          mkdir -p out
+          BUILD_ID="$(git log -1 --format=%H -- xnuloader)"
+          EXTRA_CFLAGS="$LOADER_EXTRA_CFLAGS" BUILD_ID="$BUILD_ID" xnuloader/build.sh
+          python3 xnuloader/mkpayload.py -o out/loader-payload.bin \
+            loader.efi=xnuloader/loader-phone.efi --identity v57 --usb
+          shasum -a 256 xnuloader/loader-phone.efi out/loader-payload.bin > out/loader.sha256
+          cat out/loader.sha256
+
+      - name: Prepare XNU 12377 source & dependencies
+        if: inputs.build_target == 'loader-and-kernel'
+        run: |
+          cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          mkdir -p out
+          if [ -x xnu26/deps-macos.sh ] || [ -f xnu26/deps-macos.sh ]; then
+            bash xnu26/deps-macos.sh 2>&1 | tee out/xnu26-deps.log
+          fi
+          if [ -f xnu26/apply.sh ]; then
+            bash xnu26/apply.sh 2>&1 | tee out/xnu26-apply.log
+          fi
+
+      - name: Build XNU 12377 kernel (with WARSAW_PANEL)
+        if: inputs.build_target == 'loader-and-kernel'
+        env:
+          NO_WIFI: ${{ inputs.no_wifi && '1' || '' }}
+        run: |
+          cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          mkdir -p out
+          source xnu26/env-macos.sh
+          if [ -z "${NO_WIFI:-}" ] && [ -f tools/mk-ath12k.sh ]; then
+            echo "=== Building ath12k.o ==="
+            bash tools/mk-ath12k.sh 2>&1 | tee out/mk-ath12k.log
+          fi
+          echo "=== Building XNU 12377 (WARSAW_PANEL) ==="
+          # Pass -DWARSAW_PANEL so MiniFramebufferDCS.inc / Island.h / annibale_fp.h pick warsaw constants
+          bash xnu26/build-macos.sh EXTRA_CFLAGS=-DWARSAW_PANEL > out/xnu26-build.log 2>&1 || {
+            echo "=== BUILD FAILED (last 150 lines) ==="
+            tail -n 150 out/xnu26-build.log
+            exit 1
+          }
+          tail -n 40 out/xnu26-build.log
+          ls -lh out/ "$XNU26_SRC"/BUILD/obj/*/mach.* 2>/dev/null || true
+
+      - name: Stage artifacts & checksums
+        if: always()
+        run: |
+          OUT="$RUNNER_TEMP/artifacts"
+          mkdir -p "$OUT"
+          XK="$RUNNER_TEMP/work/hackios-xnu-kernel"
+          for f in \
+            "$XK/xnuloader/loader-phone.efi" \
+            "$XK/out/loader-payload.bin" \
+            "$XK/out/loader.sha256" \
+            "$XK/out/xnu12377-local.bin" \
+            "$XK/out/xnu26-deps.log" \
+            "$XK/out/xnu26-apply.log" \
+            "$XK/out/mk-ath12k.log" \
+            "$XK/out/xnu26-build.log"; do
+            [ -f "$f" ] && cp -f "$f" "$OUT/" || true
+          done
+          # Copy any built mach.* kernel image if register-kernel was not run
+          if [ -d "$XK/xnu-src/xnu-12377.121.6/BUILD/obj" ]; then
+            find "$XK/xnu-src/xnu-12377.121.6/BUILD/obj" -maxdepth 2 -name "mach.development.*" -exec cp -f {} "$OUT/" \; || true
+          fi
+          (cd "$OUT" && shasum -a 256 * > SHA256SUMS.txt 2>/dev/null || true)
+          ls -lh "$OUT"
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: warsaw-macos-${{ inputs.build_target }}-${{ github.run_number }}
+          path: ${{ runner.temp }}/artifacts/
+          retention-days: 7
+          if-no-files-found: warn
