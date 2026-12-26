@@ -131,6 +131,14 @@ jobs:
             sed -i '' 's/-fwrapv"/-fwrapv -DWARSAW_PANEL"/' xnu26/build-macos.sh
           fi
           grep -- 'cflags=' xnu26/build-macos.sh
+          echo "=== Exporting kernel headers for deps-macos.sh --stage2 ==="
+          bash xnu26/build-macos.sh exporthdrs installhdrs > out/xnu26-hdrs.log 2>&1 || {
+            tail -n 100 out/xnu26-hdrs.log
+            exit 1
+          }
+          echo "=== Building libfirehose_kernel.a & libpthread_kext.a (stage2) ==="
+          bash xnu26/deps-macos.sh --stage2 2>&1 | tee out/xnu26-stage2.log
+          echo "=== Linking full XNU 12377 kernel ==="
           bash xnu26/build-macos.sh > out/xnu26-build.log 2>&1 || {
             echo "=== BUILD FAILED (last 150 lines) ==="
             tail -n 150 out/xnu26-build.log
