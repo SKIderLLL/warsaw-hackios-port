@@ -71,8 +71,10 @@ if [ ! -s "$OUT_DIR/arm64e/libmbedcrypto_arm64e.a" ] || [ "${FORCE_REBUILD:-0}" 
     -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
     -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
     -DMBEDTLS_FATAL_WARNINGS=OFF
-  cmake --build "$MBED_BUILD" --target mbedcrypto -j "$JOBS"
-  cp -f "$MBED_BUILD/library/libmbedcrypto.a" "$OUT_DIR/arm64e/libmbedcrypto_arm64e.a"
+  cmake --build "$MBED_BUILD" --target mbedcrypto mbedx509 -j "$JOBS"
+  /usr/bin/libtool -static -o "$OUT_DIR/arm64e/libmbedcrypto_arm64e.a" \
+    "$MBED_BUILD/library/libmbedcrypto.a" \
+    "$MBED_BUILD/library/libmbedx509.a"
 fi
 ln -sfn "$MBED_SRC" "$OUT_DIR/mbedtls"
 "$LIPO" -info "$OUT_DIR/arm64e/libmbedcrypto_arm64e.a" | grep -q "arm64e"
@@ -89,51 +91,69 @@ if [ -f "$AA_PATCH" ]; then
     echo "  [ok]   applied apple-auth-store-v1-md.patch"
   fi
 fi
+# Always expose include directory + static export.h for <apple_auth/*.hpp>
+mkdir -p "$OUT_DIR/arm64e/aa_inc/apple_auth"
+if [ -d "$AA_SRC/include" ]; then
+  cp -rf "$AA_SRC/include/"* "$OUT_DIR/arm64e/aa_inc/" 2>/dev/null || true
+fi
+cat > "$OUT_DIR/arm64e/aa_inc/apple_auth/export.h" <<'EXPORT_EOF'
+#ifndef APPLE_AUTH_EXPORT_H
+#define APPLE_AUTH_EXPORT_H
+#define APPLE_AUTH_EXPORT
+#define APPLE_AUTH_NO_EXPORT
+#ifndef APPLE_AUTH_DEPRECATED
+#  define APPLE_AUTH_DEPRECATED __attribute__((__deprecated__))
+#endif
+#ifndef APPLE_AUTH_DEPRECATED_EXPORT
+#  define APPLE_AUTH_DEPRECATED_EXPORT APPLE_AUTH_EXPORT APPLE_AUTH_DEPRECATED
+#endif
+#ifndef APPLE_AUTH_DEPRECATED_NO_EXPORT
+#  define APPLE_AUTH_DEPRECATED_NO_EXPORT APPLE_AUTH_NO_EXPORT APPLE_AUTH_DEPRECATED
+#endif
+#endif
+EXPORT_EOF
+ln -sfn "$AA_SRC" "$OUT_DIR/apple-auth"
+
 if [ ! -s "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a" ] || [ "${FORCE_REBUILD:-0}" = "1" ]; then
   rm -rf "$AA_BUILD" "$OUT_DIR/arm64e/aa_obj"
   mkdir -p "$OUT_DIR/arm64e/aa_obj"
-  # Locate ADI core C++ sources directly (avoids pulling optional CLI/Swift/Python targets).
-  if [ -d "$AA_SRC/src" ]; then
-    mapfile_list=$(find "$AA_SRC/src" -maxdepth 3 -name '*.cpp' ! -name '*test*' ! -name '*main*' ! -name '*cli*' ! -name '*server*' ! -name '*daemon*' | sort)
-  else
-    mapfile_list=""
-  fi
-  if [ -f "$AA_SRC/CMakeLists.txt" ] && [ -z "$mapfile_list" ]; then
-    cmake -S "$AA_SRC" -B "$AA_BUILD" -G Ninja \
-      -DCMAKE_SYSTEM_NAME=iOS \
-      -DCMAKE_OSX_SYSROOT="$SDK" \
-      -DCMAKE_OSX_ARCHITECTURES=arm64e \
-      -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
-      -DCMAKE_C_COMPILER="$CC" \
-      -DCMAKE_CXX_COMPILER="$CXX" \
-      -DCMAKE_CXX_FLAGS="-target arm64e-apple-ios${IOS_MIN} -std=c++20 -O2" \
-      -DMBEDTLS_INCLUDE_DIR="$MBED_SRC/include" \
-      -DBUILD_TESTING=OFF
-    cmake --build "$AA_BUILD" -j "$JOBS"
-    AA_LIB="$(find "$AA_BUILD" -name '*apple_auth*.a' | head -n 1)"
-    test -n "$AA_LIB"
-    cp -f "$AA_LIB" "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a"
-  else
-    # Compile apple-auth ADI core sources directly against MbedTLS headers.
-    AA_OBJS=()
-    for s in $mapfile_list; do
-      obj="$OUT_DIR/arm64e/aa_obj/$(echo "${s#$AA_SRC/}" | tr '/' '_').o"
-      AA_OBJS+=("$obj")
-      "$CXX" -target "arm64e-apple-ios${IOS_MIN}" -isysroot "$SDK" \
-        -std=c++20 -O2 \
-        -I"$AA_SRC/include" -I"$AA_SRC/src" -I"$MBED_SRC/include" \
-        -c "$s" -o "$obj"
-    done
-    test "${#AA_OBJS[@]}" -gt 0 || { echo "ERROR: no apple-auth C++ sources found under $AA_SRC" >&2; exit 1; }
-    rm -f "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a"
-    "$AR" rcs "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a" "${AA_OBJS[@]}"
-    "$RANLIB" "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a"
-  fi
-fi
-# Expose include directory for <apple_auth/*.hpp>
-ln -sfn "$AA_SRC" "$OUT_DIR/apple-auth"
-if [ -d "$AA_SRC/include" ]; then
-  cp -rf "$AA_SRC/include/"* "$OUT_DIR/arm64e/aa_inc/" 2>/dev/null || true
+  # Exact static core + store source list from apple-auth v0.1.3 CMakeLists.txt
+  # (avoids pulling client/appstore/archive/testflight targets that need curl/nlohmann_json).
+  AA_SRCS=(
+    src/adi/core.cpp
+    src/adi/key_derivation.cpp
+    src/adi/file_key/mutation.cpp
+    src/adi/state.cpp
+    src/adi/otp.cpp
+    src/adi/mac.cpp
+    src/adi/android.cpp
+    src/adi/parameters.cpp
+    src/adi/provisioning.cpp
+    src/adi/provisioning/mixer.cpp
+    src/adi/provisioning/seed.cpp
+    src/api/c_api.cpp
+    src/crypto/crypto.cpp
+    src/crypto/session_crypto.cpp
+    src/crypto/srp.cpp
+    src/sap/session.cpp
+    src/sap/certificate.cpp
+    src/store/core.cpp
+  )
+  AA_OBJS=()
+  for rel in "${AA_SRCS[@]}"; do
+    s="$AA_SRC/$rel"
+    test -f "$s" || { echo "ERROR: missing apple-auth source $s" >&2; exit 1; }
+    obj="$OUT_DIR/arm64e/aa_obj/${rel//\//_}.o"
+    AA_OBJS+=("$obj")
+    "$CXX" -target "arm64e-apple-ios${IOS_MIN}" -isysroot "$SDK" \
+      -std=c++20 -O2 -DAPPLE_AUTH_STATIC_DEFINE \
+      -I"$OUT_DIR/arm64e/aa_inc" -I"$AA_SRC/include" -I"$AA_SRC/src" -I"$MBED_SRC/include" \
+      -c "$s" -o "$obj"
+  done
+  test "${#AA_OBJS[@]}" -gt 0 || { echo "ERROR: no apple-auth C++ sources found under $AA_SRC" >&2; exit 1; }
+  rm -f "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a"
+  "$AR" rcs "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a" "${AA_OBJS[@]}"
+  "$RANLIB" "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a"
 fi
 "$LIPO" -info "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a" | grep -q "arm64e"
 
