@@ -67,7 +67,7 @@ jobs:
       - name: Install Homebrew build tools
         run: |
           brew update
-          brew install llvm lld sevenzip || true
+          brew install llvm lld sevenzip make || true
           python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
@@ -121,8 +121,12 @@ jobs:
             bash tools/mk-ath12k.sh 2>&1 | tee out/mk-ath12k.log
           fi
           echo "=== Building XNU 12377 (WARSAW_PANEL) ==="
-          # Pass -DWARSAW_PANEL so MiniFramebufferDCS.inc / Island.h / annibale_fp.h pick warsaw constants
-          bash xnu26/build-macos.sh EXTRA_CFLAGS=-DWARSAW_PANEL > out/xnu26-build.log 2>&1 || {
+          # Ensure -DWARSAW_PANEL is included in RC_NONARCH_CFLAGS (build-macos.sh ignores EXTRA_CFLAGS)
+          if ! grep -q -- '-DWARSAW_PANEL' xnu26/build-macos.sh; then
+            sed -i '' 's/-fwrapv"/-fwrapv -DWARSAW_PANEL"/' xnu26/build-macos.sh
+          fi
+          grep -- 'cflags=' xnu26/build-macos.sh
+          bash xnu26/build-macos.sh > out/xnu26-build.log 2>&1 || {
             echo "=== BUILD FAILED (last 150 lines) ==="
             tail -n 150 out/xnu26-build.log
             exit 1
