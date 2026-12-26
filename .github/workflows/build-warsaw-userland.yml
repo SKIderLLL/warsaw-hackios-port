@@ -28,13 +28,24 @@ concurrency:
 
 jobs:
   build-userland:
-    name: Build iOS 26 Userland on macOS 15
-    runs-on: macos-15
+    name: Build iOS 26 Userland on macOS 26 / Xcode 26.6
+    runs-on: macos-26
     timeout-minutes: 90
 
     steps:
       - name: Checkout warsaw-port
         uses: actions/checkout@v4
+
+      - name: Select Xcode 26.6 and verify iOS SDK
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK version: ${SDK_VERSION}"
+          case "${SDK_VERSION}" in
+            26.*) ;;
+            *) echo "ERROR: expected iOS 26 SDK, got ${SDK_VERSION}" >&2; exit 1 ;;
+          esac
 
       - name: Aggressively free disk space on macOS runner
         run: |
