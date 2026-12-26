@@ -1,0 +1,211 @@
+name: Build warsaw libannibaleair.dylib (arm64e, macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      userland_branch:
+        description: "Upstream hackios-xnu-userland branch"
+        type: string
+        required: false
+        default: "k90-port"
+      mesa_version:
+        description: "Mesa version"
+        type: string
+        required: false
+        default: "26.2.5"
+      mesa_sha256:
+        description: "Mesa tarball SHA256"
+        type: string
+        required: false
+        default: "794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: warsaw-air-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-air:
+    name: Build arm64e libannibaleair.dylib on macOS 15
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout warsaw-port
+        uses: actions/checkout@v4
+
+      - name: Install Homebrew deps (bison, ninja, gpatch)
+        run: |
+          brew install bison flex ninja gpatch || true
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/flex/bin" >> "$GITHUB_PATH"
+          which bison ninja gpatch || true
+          xcodebuild -version
+          echo "iPhoneOS SDK version: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK path: $(xcrun --sdk iphoneos --show-sdk-path)"
+
+      - name: Clone upstream hackios-xnu-userland
+        run: |
+          mkdir -p "$RUNNER_TEMP/ws"
+          cd "$RUNNER_TEMP/ws"
+          git clone --depth 1 --branch "${{ inputs.userland_branch }}" https://github.com/iola1999/hackios-xnu-userland.git hackios-xnu-userland
+          git -C hackios-xnu-userland log --oneline -n 3
+
+      - name: Download, unpack & patch Mesa ${{ inputs.mesa_version }}
+        env:
+          MESA_VERSION: ${{ inputs.mesa_version }}
+          MESA_SHA256: ${{ inputs.mesa_sha256 }}
+        run: |
+          set -euo pipefail
+          U="$RUNNER_TEMP/ws/hackios-xnu-userland"
+          W="$RUNNER_TEMP/mesa-arm64e"
+          OUT="$RUNNER_TEMP/artifacts"
+          mkdir -p "$W" "$OUT"
+          cd "$W"
+
+          curl -sL --fail -o "mesa-${MESA_VERSION}.tar.xz" "https://archive.mesa3d.org/mesa-${MESA_VERSION}.tar.xz"
+          echo "${MESA_SHA256}  mesa-${MESA_VERSION}.tar.xz" | shasum -a 256 -c
+          tar -xJf "mesa-${MESA_VERSION}.tar.xz"
+
+          PATCH_BIN="$(command -v gpatch || command -v patch)"
+          echo "Using patch: $PATCH_BIN ($($PATCH_BIN --version | head -n 1))"
+
+          export LC_ALL=C
+          PATCH_LIST=()
+          for p in "$U"/tools/mesa/*.patch "$U"/tools/mesa/rebase-26/*.patch; do
+            PATCH_LIST+=("$p")
+          done
+          printf '%s\n' "${PATCH_LIST[@]}" | wc -l
+
+          PATCHES_SHA="$(cat "${PATCH_LIST[@]}" | shasum -a 256 | awk '{print $1}')"
+          : > "$OUT/patch.log"
+          for p in "${PATCH_LIST[@]}"; do
+            echo "--- $(basename "$p") ---" >> "$OUT/patch.log"
+            "$PATCH_BIN" -s --fuzz=0 --batch --no-backup-if-mismatch -d "mesa-${MESA_VERSION}" -p1 < "$p" >> "$OUT/patch.log" 2>&1
+          done
+
+          REJECTS="$(find "mesa-${MESA_VERSION}" -name '*.rej' | LC_ALL=C sort || true)"
+          if [ -n "$REJECTS" ]; then
+            echo "ERROR: patch rejects found:" >&2
+            echo "$REJECTS" >&2
+            exit 1
+          fi
+          DROPPED="$(grep -cE 'File to patch:|malformed patch|fuzz' "$OUT/patch.log" || true)"
+          if [ "$DROPPED" != "0" ]; then
+            echo "ERROR: patch skip/fuzz lines found:" >&2
+            grep -nE 'File to patch:|malformed patch|fuzz' "$OUT/patch.log" >&2
+            exit 1
+          fi
+          echo "$PATCHES_SHA" > "mesa-${MESA_VERSION}/.annibale-patches"
+
+          rm -rf "mesa-${MESA_VERSION}/src/annibale-drm" "mesa-${MESA_VERSION}/src/compiler/air"
+          cp -r "$U/tools/mesa/annibale-drm" "mesa-${MESA_VERSION}/src/annibale-drm"
+          cp -r "$U/tools/mesa/air" "mesa-${MESA_VERSION}/src/compiler/air"
+          echo "Mesa ${MESA_VERSION} prepared cleanly (patches sha256: $PATCHES_SHA)"
+
+      - name: Setup Meson venv & configure arm64e cross-build
+        env:
+          MESA_VERSION: ${{ inputs.mesa_version }}
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/mesa-arm64e"
+          OUT="$RUNNER_TEMP/artifacts"
+          cd "$W"
+
+          python3 -m venv "$W/venv"
+          "$W/venv/bin/pip" -q install --upgrade pip
+          "$W/venv/bin/pip" -q install mako pyyaml packaging "meson==1.12.1"
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          CLANG="$(xcrun --find clang)"
+          CLANGXX="$(xcrun --find clang++)"
+          AR="$(xcrun --find ar)"
+          RANLIB="$(xcrun --find ranlib)"
+          STRIP="$(xcrun --find strip)"
+          BISON="/opt/homebrew/opt/bison/bin/bison"
+
+          # Use 26.0 deployment target if the installed SDK is >= 26, otherwise match SDK version.
+          MIN_IOS="$(python3 -c 'import sys; v=sys.argv[1]; print("26.0" if int(v.split(".")[0]) >= 26 else v)' "$SDK_VER")"
+          echo "Using -miphoneos-version-min=${MIN_IOS} (SDK ${SDK_VER})"
+
+          python3 -c "
+          import pathlib
+          target = ['-arch', 'arm64e', '-isysroot', '$SDK', '-miphoneos-version-min=${MIN_IOS}']
+          text = (
+              '[binaries]\n'
+              \"bison = '$BISON'\n\"
+              f'c = {[ \"$CLANG\", *target ]!r}\n'
+              f'cpp = {[ \"$CLANGXX\", *target, \"-fuse-cxa-atexit\" ]!r}\n'
+              f'objc = {[ \"$CLANG\", *target ]!r}\n'
+              \"ar = '$AR'\n\"
+              \"ranlib = '$RANLIB'\n\"
+              \"strip = '$STRIP'\n\"
+              \"pkg-config = '/usr/bin/false'\n\n\"
+              '[host_machine]\n'
+              \"system = 'darwin'\nsubsystem = 'ios'\ncpu_family = 'aarch64'\ncpu = 'arm64e'\nendian = 'little'\n\n\"
+              '[properties]\nneeds_exe_wrapper = true\n'
+          )
+          pathlib.Path('cross.ini').write_text(text)
+          "
+          cat cross.ini
+
+          export PATH="/opt/homebrew/opt/bison/bin:$W/venv/bin:$PATH"
+          export PYTHONHASHSEED=0
+          "$W/venv/bin/meson" setup "$W/build" "$W/mesa-${MESA_VERSION}" \
+            --cross-file "$W/cross.ini" \
+            --wrap-mode=nofallback --prefix=/annibale --libdir=lib --buildtype=release \
+            -Db_ndebug=true -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm \
+            -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true \
+            -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+            -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= \
+            -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false \
+            2>&1 | tee "$OUT/meson-setup.log"
+
+      - name: Build libannibaleair.dylib (arm64e)
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/mesa-arm64e"
+          OUT="$RUNNER_TEMP/artifacts"
+          export PATH="/opt/homebrew/opt/bison/bin:$W/venv/bin:$PATH"
+          export PYTHONHASHSEED=0
+
+          JOBS="$(sysctl -n hw.ncpu)"
+          echo "Building with -j${JOBS}..."
+          ninja -C "$W/build" -j"$JOBS" src/gallium/drivers/freedreno/libannibaleair.dylib \
+            2>&1 | tee "$OUT/ninja-air.log"
+
+          LIB="$W/build/src/gallium/drivers/freedreno/libannibaleair.dylib"
+          strip -x -o "$OUT/libannibaleair.dylib" "$LIB"
+          install_name_tool -id /annibale/lib/libannibaleair.dylib "$OUT/libannibaleair.dylib"
+          codesign --force --sign - "$OUT/libannibaleair.dylib"
+
+          echo "=== Install name ==="
+          otool -D "$OUT/libannibaleair.dylib"
+          echo "=== Exports (_rwa_*) ==="
+          nm -gU "$OUT/libannibaleair.dylib" | awk '{print $NF}' | LC_ALL=C sort > "$OUT/exports-rwa.txt"
+          grep -c '^_rwa_' "$OUT/exports-rwa.txt"
+          grep -q '^_rwa_device_name$' "$OUT/exports-rwa.txt"
+          grep -q '^_rwa_compute_get_reflection$' "$OUT/exports-rwa.txt"
+          file "$OUT/libannibaleair.dylib"
+          ls -lh "$OUT/libannibaleair.dylib"
+
+      - name: Publish libannibaleair.dylib to Private GitHub Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OUT="$RUNNER_TEMP/artifacts"
+          mkdir -p "$OUT"
+          (cd "$OUT" && shasum -a 256 * > SHA256SUMS.txt 2>/dev/null || true)
+          ls -lh "$OUT"
+          TAG="ci-air-r${{ github.run_number }}"
+          if [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
+            gh release create "$TAG" "$OUT"/* \
+              --title "CI AIR: $TAG" \
+              --notes "Automated arm64e libannibaleair.dylib build (Mesa ${{ inputs.mesa_version }}, ${{ github.sha }})" \
+              --prerelease || true
+          fi
