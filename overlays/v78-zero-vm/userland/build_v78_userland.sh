@@ -115,12 +115,13 @@ NAC_IOSSTORE_CPP="$DEPS_DIR/arm64/iOSStore/app/src/main/cpp"
   "$DEPS_DIR/arm64/lib/libunicorn_arm64.a" \
   -framework Foundation -framework Security -lz -lpthread \
   -o "$OUT/redwood_nacd"
-"$CODESIGN" -f -s - "$OUT/redwood_nacd"
+"$CODESIGN" -f -s - --entitlements "$USR/redwood_nacd.entitlements" "$OUT/redwood_nacd"
 "$CODESIGN" -v "$OUT/redwood_nacd"
 file "$OUT/redwood_nacd" | grep -q "arm64"
 ! file "$OUT/redwood_nacd" | grep -q "arm64e"
 ! "$OTOOL" -L "$OUT/redwood_nacd" | grep -q "PrivateFrameworks"
-echo "  [6/6] redwood_nacd OK"
+nm "$OUT/redwood_nacd" | grep -q "ipatool_jit_write_protect"
+echo "  [6/6] redwood_nacd OK (strict W^X + dynamic-codesigning)"
 
 # Stage binaries, dylibs, and LaunchDaemons into root/
 install -m 0755 "$OUT/libredwood26_fp.dylib" "$ROOT_DIR/lib/libredwood26_fp.dylib"

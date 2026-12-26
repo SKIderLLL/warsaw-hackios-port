@@ -34,7 +34,7 @@
 		<string>/annibale/bin/redwood_anisetted</string>
 	</array>
 	<key>RunAtLoad</key>
-	<false/>
+	<true/>
 	<key>StandardErrorPath</key>
 	<string>/private/var/anisetted.log</string>
 	<key>StandardOutPath</key>

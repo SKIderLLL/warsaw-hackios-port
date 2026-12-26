@@ -24,7 +24,7 @@
 		<integer>100</integer>
 	</dict>
 	<key>RunAtLoad</key>
-	<false/>
+	<true/>
 	<key>EnablePressuredExit</key>
 	<false/>
 	<key>KeepAlive</key>
@@ -38,9 +38,9 @@
 	<key>ThrottleInterval</key>
 	<integer>5</integer>
 	<key>StandardOutPath</key>
-	<string>/dev/null</string>
+	<string>/private/var/redwood_nacd.log</string>
 	<key>StandardErrorPath</key>
-	<string>/dev/null</string>
+	<string>/private/var/redwood_nacd.log</string>
 	<key>UserName</key>
 	<string>root</string>
 </dict>

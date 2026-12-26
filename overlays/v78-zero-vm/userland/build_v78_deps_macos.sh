@@ -160,21 +160,71 @@ fi
 echo "==> [4/4] Building Unicorn 2.1.1 (pure arm64 non-PAC strict W^X) + iOSStore NAC subset..."
 UC_SRC="$STAGE_DIR/unicorn-2.1.1"
 UC_BUILD="$STAGE_DIR/unicorn-build-arm64"
+# Unicorn 2.1.1 iOS arm64 strict W^X patch (no MAP_JIT, no SPRR on Qualcomm Oryon):
+# 1. alloc_code_gen_buffer() allocates PROT_WRITE | PROT_READ (never RWX).
+# 2. Unwrap HAVE_PTHREAD_JIT_PROTECT guard around tb_exec_unlock() in tb_gen_code().
+# 3. Implement tb_exec_is_locked()/tb_exec_change() via mprotect(RW <-> RX) in
+#    translate-all.c, tracking uc->current_executable without SPRR registers.
 python3 - "$UC_SRC" <<'PYWX'
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
 tb_gen = root / "qemu/accel/tcg/translate-all.c"
 txt = tb_gen.read_text(encoding="utf-8")
-if "RW_IOS_STRICT_WX_PATCHED" not in txt:
-    assert "MAP_PRIVATE | MAP_ANONYMOUS" in txt, "unexpected Unicorn translate-all.c layout"
-    txt = txt.replace(
-        "PROT_READ | PROT_WRITE | PROT_EXEC",
-        "PROT_READ | PROT_WRITE /* RW_IOS_STRICT_WX_PATCHED */",
+marker = "ipatool_jit_write_protect"
+if marker not in txt:
+    old_prot = "int prot = PROT_WRITE | PROT_READ | PROT_EXEC;"
+    assert txt.count(old_prot) == 1, f"expected 1 alloc_code_gen_buffer prot line, got {txt.count(old_prot)}"
+    txt = txt.replace(old_prot, "int prot = PROT_WRITE | PROT_READ; /* RW_IOS_STRICT_WX_PATCHED */", 1)
+
+    old_unlock = (
+        "#ifdef HAVE_PTHREAD_JIT_PROTECT\n"
+        "    tb_exec_unlock(cpu->uc);\n"
+        "#endif"
     )
+    assert txt.count(old_unlock) == 1, f"expected 1 HAVE_PTHREAD_JIT_PROTECT tb_exec_unlock guard, got {txt.count(old_unlock)}"
+    txt = txt.replace(old_unlock, "    tb_exec_unlock(cpu->uc); /* RW_IOS_STRICT_WX_PATCHED */", 1)
+
+    old_tb_fn = (
+        "#if defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) && defined(HAVE_SPRR) && (defined(__arm__) || defined(__aarch64__))\n"
+        "static bool tb_exec_is_locked(struct uc_struct *uc)\n"
+    )
+    assert txt.count(old_tb_fn) == 1, f"expected 1 tb_exec_is_locked block, got {txt.count(old_tb_fn)}"
+    new_tb_fn = (
+        "void ipatool_jit_write_protect(struct uc_struct *uc, int enabled);\n"
+        "#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) && (defined(__arm__) || defined(__aarch64__))\n"
+        "void ipatool_jit_write_protect(struct uc_struct *uc, int enabled)\n"
+        "{\n"
+        "    TCGContext *ctx = uc->tcg_ctx;\n"
+        "    if (ctx && ctx->initial_buffer &&\n"
+        "        mprotect(ctx->initial_buffer, ctx->initial_buffer_size,\n"
+        "                 PROT_READ | (enabled ? PROT_EXEC : PROT_WRITE)) != 0) {\n"
+        "        perror(\"protect Unicorn translation buffer\");\n"
+        "        abort();\n"
+        "    }\n"
+        "}\n"
+        "static bool tb_exec_is_locked(struct uc_struct *uc)\n"
+        "{\n"
+        "    return uc->current_executable;\n"
+        "}\n"
+        "static void tb_exec_change(struct uc_struct *uc, bool executable)\n"
+        "{\n"
+        "    if (uc->current_executable != executable) {\n"
+        "        ipatool_jit_write_protect(uc, executable);\n"
+        "        uc->current_executable = executable;\n"
+        "    }\n"
+        "}\n"
+        "#elif defined(__APPLE__) && defined(HAVE_PTHREAD_JIT_PROTECT) && defined(HAVE_SPRR) && (defined(__arm__) || defined(__aarch64__))\n"
+        "static bool tb_exec_is_locked(struct uc_struct *uc)\n"
+    )
+    txt = txt.replace(old_tb_fn, new_tb_fn, 1)
+    assert "PROT_WRITE | PROT_READ | PROT_EXEC" not in txt, "leftover RWX prot in translate-all.c"
     tb_gen.write_text(txt, encoding="utf-8")
+    print("  [ok]   patched Unicorn 2.1.1 translate-all.c for iOS arm64 strict W^X (mprotect RW<->RX)")
+else:
+    print("  [skip] Unicorn 2.1.1 translate-all.c strict W^X already patched")
 PYWX
 
-if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || [ "${FORCE_REBUILD:-0}" = "1" ]; then
+if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || ! nm "$OUT_DIR/arm64/lib/libunicorn_arm64.a" 2>/dev/null | grep -q "ipatool_jit_write_protect" || [ "${FORCE_REBUILD:-0}" = "1" ]; then
   rm -rf "$UC_BUILD"
   cmake -S "$UC_SRC" -B "$UC_BUILD" -G Ninja \
     -DCMAKE_SYSTEM_NAME=iOS \
@@ -209,6 +259,10 @@ if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || [ "${FORCE_REBUILD:-0}" =
   fi
   test "$(wc -c < "$OUT_DIR/arm64/lib/libunicorn_arm64.a")" -gt 1048576 || {
     echo "ERROR: libunicorn_arm64.a is unexpectedly small ($(wc -c < "$OUT_DIR/arm64/lib/libunicorn_arm64.a") B)" >&2
+    exit 1
+  }
+  nm "$OUT_DIR/arm64/lib/libunicorn_arm64.a" | grep -q "ipatool_jit_write_protect" || {
+    echo "ERROR: libunicorn_arm64.a missing ipatool_jit_write_protect strict W^X toggle" >&2
     exit 1
   }
 fi
