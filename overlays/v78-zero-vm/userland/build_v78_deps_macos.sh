@@ -191,8 +191,10 @@ if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || [ "${FORCE_REBUILD:-0}" =
     -DBUILD_SHARED_LIBS=OFF \
     -DUNICORN_BUILD_TESTS=OFF \
     -DUNICORN_INSTALL=OFF
-  cmake --build "$UC_BUILD" --target unicorn-static -j "$JOBS"
-  cp -f "$UC_BUILD/libunicorn.a" "$OUT_DIR/arm64/lib/libunicorn_arm64.a"
+  cmake --build "$UC_BUILD" --target unicorn -j "$JOBS"
+  UC_LIB="$(find "$UC_BUILD" -maxdepth 2 \( -name 'libunicorn.a' -o -name 'libunicorn-static.a' \) | head -n 1)"
+  test -n "$UC_LIB" || { echo "ERROR: libunicorn*.a not found under $UC_BUILD" >&2; exit 1; }
+  cp -f "$UC_LIB" "$OUT_DIR/arm64/lib/libunicorn_arm64.a"
 fi
 cp -rf "$UC_SRC/include/unicorn" "$OUT_DIR/arm64/include/"
 "$LIPO" -info "$OUT_DIR/arm64/lib/libunicorn_arm64.a" | grep -q "architecture: arm64$"
