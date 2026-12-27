@@ -9560,9 +9560,11 @@ rw_dict_set_key_ci(NSMutableDictionary *dict, NSString *key, id val)
  * gsa.apple.com/grandslam/... so AppStore/appstored/setup.icloud.com preserve native iOS headers.
  */
 static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
+static void (*orig_aias_task_complete)(id, SEL, id, id, id);
 static _Thread_local int t_in_aias_hook = 0;
 static uint32_t g_aias_gsa_log_cnt = 0;
 static uint32_t g_aias_ret_log_cnt = 0;
+static uint32_t g_aias_task_log_cnt = 0;
 static int g_aias_req_api_logged = 0;
 
 static unsigned int
@@ -9716,6 +9718,39 @@ hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
 		rw_log_aias_request_api(result);
 	}
 	return result;
+}
+
+static void
+hook_aias_urlsession_task_complete(id self, SEL _cmd, NSURLSession *session,
+    NSURLSessionTask *task, NSError *error)
+{
+	void (*orig_fn)(id, SEL, id, id, id) =
+	    __atomic_load_n(&orig_aias_task_complete, __ATOMIC_ACQUIRE);
+	NSURL *url = task.currentRequest.URL;
+	if (url == nil) {
+		url = task.originalRequest.URL;
+	}
+	NSString *urlString = [url isKindOfClass:[NSURL class]] ? [url absoluteString] : nil;
+	if (urlString != nil && rw_url_is_gsa_host(urlString.UTF8String)) {
+		NSHTTPURLResponse *httpResponse = [task.response isKindOfClass:[NSHTTPURLResponse class]]
+		    ? (NSHTTPURLResponse *)task.response : nil;
+		long httpStatus = httpResponse != nil ? (long)httpResponse.statusCode : 0L;
+		long errorCode = error != nil ? (long)error.code : 0L;
+		const char *errorDomain = error.domain.UTF8String;
+		char safePath[104];
+		rw_gsa_format_safe_path(urlString.UTF8String, safePath, sizeof(safePath));
+		rw_aa_login_diag_append("AIASSessionResponse",
+		    safePath[0] != '\0' ? safePath : "gsa.apple.com", httpStatus, errorCode,
+		    error == nil ? 1 : 0);
+		if (__atomic_fetch_add(&g_aias_task_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+			rw_log("redwood_store[akd]: AIASSession GSA complete path=%.96s http=%ld err=%.40s:%ld\n",
+			    safePath[0] != '\0' ? safePath : "gsa.apple.com", httpStatus,
+			    errorDomain != NULL ? errorDomain : "none", errorCode);
+		}
+	}
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, session, task, error);
+	}
 }
 
 /*
@@ -11664,13 +11699,19 @@ install_anisette_hooks(void)
 		}
 	}
 	if (g_is_akd && !done_aias && objc_getClass("AIASSession") != Nil) {
-		if (rw_hook_method("AIASSession",
+		int cnt = 0;
+		cnt += rw_hook_method("AIASSession",
 		        "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
-		        false, (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url)) {
+		        false, (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url) ? 1 : 0;
+		cnt += rw_hook_method("AIASSession",
+		        "URLSession:task:didCompleteWithError:",
+		        false, (IMP)hook_aias_urlsession_task_complete,
+		        (IMP *)&orig_aias_task_complete) ? 1 : 0;
+		if (cnt > 0) {
 			done_aias = true;
-			rw_record_boot_hooks(RW_GRP_AK_REQ, 1);
+			rw_record_boot_hooks(RW_GRP_AK_REQ, cnt);
 			if (g_store_verbose) {
-				rw_log("redwood_store[akd]: AIASSession GSA identity alignment hook armed\n");
+				rw_log("redwood_store[akd]: AIASSession GSA request/completion hooks armed (%d)\n", cnt);
 			}
 		}
 	}
