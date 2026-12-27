@@ -9563,6 +9563,52 @@ static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
 static _Thread_local int t_in_aias_hook = 0;
 static uint32_t g_aias_gsa_log_cnt = 0;
 static uint32_t g_aias_ret_log_cnt = 0;
+static int g_aias_req_api_logged = 0;
+
+static bool
+rw_aias_selector_is_relevant(const char *name)
+{
+	static const char *const needles[] = {
+		"completion", "Completion", "response", "Response", "callback", "Callback",
+		"start", "Start", "perform", "Perform", "execute", "Execute",
+		"finish", "Finish", "result", "Result", "delegate", "Delegate",
+	};
+	if (name == NULL) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+		if (strstr(name, needles[i]) != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+rw_log_aias_request_api(id result)
+{
+	if (result == nil || __atomic_exchange_n(&g_aias_req_api_logged, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	unsigned int logged = 0;
+	for (Class cls = object_getClass(result); cls != Nil && cls != objc_getClass("NSObject");
+	     cls = class_getSuperclass(cls)) {
+		unsigned int count = 0;
+		Method *methods = class_copyMethodList(cls, &count);
+		for (unsigned int i = 0; methods != NULL && i < count && logged < 24; i++) {
+			const char *name = sel_getName(method_getName(methods[i]));
+			if (rw_aias_selector_is_relevant(name)) {
+				rw_log("redwood_store[akd]: AIASRequest API selector %.72s\n", name);
+				logged++;
+			}
+		}
+		free(methods);
+		if (logged >= 24) {
+			break;
+		}
+	}
+	rw_log("redwood_store[akd]: AIASRequest API selector_count=%u\n", logged);
+}
 
 static id
 hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
@@ -9676,6 +9722,7 @@ hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
 		}
 		rw_log("redwood_store[akd]: AIASSession GSA return class=%.48s status=%ld err=%.40s:%ld\n",
 		    cls != NULL ? cls : "unknown", status, ed, ec);
+		rw_log_aias_request_api(result);
 	}
 	return result;
 }
