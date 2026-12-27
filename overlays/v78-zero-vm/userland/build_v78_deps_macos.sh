@@ -224,7 +224,7 @@ else:
     print("  [skip] Unicorn 2.1.1 translate-all.c strict W^X already patched")
 PYWX
 
-if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || ! nm "$OUT_DIR/arm64/lib/libunicorn_arm64.a" 2>/dev/null | grep -q "ipatool_jit_write_protect" || [ "${FORCE_REBUILD:-0}" = "1" ]; then
+if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || ! nm "$OUT_DIR/arm64/lib/libunicorn_arm64.a" 2>/dev/null | grep -F "ipatool_jit_write_protect" >/dev/null || [ "${FORCE_REBUILD:-0}" = "1" ]; then
   rm -rf "$UC_BUILD"
   cmake -S "$UC_SRC" -B "$UC_BUILD" -G Ninja \
     -DCMAKE_SYSTEM_NAME=iOS \
@@ -261,7 +261,7 @@ if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || ! nm "$OUT_DIR/arm64/lib/
     echo "ERROR: libunicorn_arm64.a is unexpectedly small ($(wc -c < "$OUT_DIR/arm64/lib/libunicorn_arm64.a") B)" >&2
     exit 1
   }
-  nm "$OUT_DIR/arm64/lib/libunicorn_arm64.a" | grep -q "ipatool_jit_write_protect" || {
+  nm "$OUT_DIR/arm64/lib/libunicorn_arm64.a" | grep -F "ipatool_jit_write_protect" >/dev/null || {
     echo "ERROR: libunicorn_arm64.a missing ipatool_jit_write_protect strict W^X toggle" >&2
     exit 1
   }

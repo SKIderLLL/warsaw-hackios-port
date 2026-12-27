@@ -120,7 +120,7 @@ NAC_IOSSTORE_CPP="$DEPS_DIR/arm64/iOSStore/app/src/main/cpp"
 file "$OUT/redwood_nacd" | grep -q "arm64"
 ! file "$OUT/redwood_nacd" | grep -q "arm64e"
 ! "$OTOOL" -L "$OUT/redwood_nacd" | grep -q "PrivateFrameworks"
-nm "$OUT/redwood_nacd" | grep -q "ipatool_jit_write_protect"
+nm "$OUT/redwood_nacd" | grep -F "ipatool_jit_write_protect" >/dev/null
 echo "  [6/6] redwood_nacd OK (strict W^X + dynamic-codesigning)"
 
 # Stage binaries, dylibs, and LaunchDaemons into root/
