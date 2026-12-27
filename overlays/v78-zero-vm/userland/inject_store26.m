@@ -6519,6 +6519,24 @@ hook_as_url_finish(id self, SEL _cmd, id error)
 	}
 }
 
+static bool g_as_url_finish_installed = false;
+static void
+install_as_url_finish_trace(void)
+{
+	if ((!g_is_appstore && !g_is_preferences) || g_as_url_finish_installed) {
+		return;
+	}
+	Class tc = objc_getClass("__NSCFLocalSessionTask");
+	Method m = tc != Nil ? class_getInstanceMethod(tc, sel_registerName("_onqueue_didFinishWithError:")) : NULL;
+	if (m != NULL && method_getNumberOfArguments(m) == 3 &&
+	    method_getTypeEncoding(m) != NULL && strcmp(method_getTypeEncoding(m), "v24@0:8@16") == 0 &&
+	    rw_hook_method("__NSCFLocalSessionTask", "_onqueue_didFinishWithError:",
+	        false, (IMP)hook_as_url_finish, (IMP *)&orig_as_url_finish)) {
+		g_as_url_finish_installed = true;
+		rw_log("redwood_store[%s]: __NSCFLocalSessionTask finish trace armed\n", g_proc);
+	}
+}
+
 static NSInteger (*orig_ams_reverse_push_enabled)(id, SEL);
 static NSInteger
 hook_ams_reverse_push_enabled(id self, SEL _cmd)
@@ -6666,19 +6684,7 @@ install_store_hooks(void)
 			}
 		}
 	}
-	static bool done_as_url = false;
-	if ((g_is_appstore || g_is_preferences) && !done_as_url) {
-		Class tc = objc_getClass("__NSCFLocalSessionTask");
-		Method m = tc != Nil ? class_getInstanceMethod(tc, sel_registerName("_onqueue_didFinishWithError:")) : NULL;
-		if (m != NULL && method_getNumberOfArguments(m) == 3 &&
-		    method_getTypeEncoding(m) != NULL && strcmp(method_getTypeEncoding(m), "v24@0:8@16") == 0) {
-			done_as_url = rw_hook_method("__NSCFLocalSessionTask", "_onqueue_didFinishWithError:",
-			    false, (IMP)hook_as_url_finish, (IMP *)&orig_as_url_finish);
-			if (done_as_url) {
-				rw_log("redwood_store[%s]: __NSCFLocalSessionTask finish trace armed\n", g_proc);
-			}
-		}
-	}
+	install_as_url_finish_trace();
 	if (!done_shim && objc_getClass("ISAMSBagShim") != Nil) {
 		done_shim = true;
 		rw_hook_method("ISAMSBagShim", "arrayForKey:", false, (IMP)hook_shim_arrayForKey, (IMP *)&orig_shim_arrayForKey);
@@ -16304,6 +16310,7 @@ redwood_store26_init(void)
 	}
 	if (g_is_preferences) {
 		rw_install_all_objc_hooks();
+		install_as_url_finish_trace();
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("redwood_store[Preferences]: loaded (aa_anisette_only=1 hooks=%s)\n", hooks_buf);
