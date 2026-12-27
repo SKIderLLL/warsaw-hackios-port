@@ -6481,7 +6481,7 @@ static uint32_t g_as_url_finish_cnt = 0u;
 static void
 hook_as_url_finish(id self, SEL _cmd, id error)
 {
-	if (g_is_appstore) {
+	if (g_is_appstore || g_is_preferences) {
 		uint32_t idx = __atomic_fetch_add(&g_as_url_finish_cnt, 1u, __ATOMIC_RELAXED);
 		if (idx < 80u) {
 			id req = [self respondsToSelector:sel_registerName("originalRequest")]
@@ -6501,11 +6501,17 @@ hook_as_url_finish(id self, SEL _cmd, id error)
 				if (ne.domain.UTF8String != NULL) ed = ne.domain.UTF8String;
 				ec = (long)ne.code;
 			}
-			rw_log("redwood_store[AppStore]: url #%u host=%.48s path=%.64s status=%ld rx=%lld err=%.40s:%ld\n",
-			    idx,
-			    u.host.UTF8String != NULL ? u.host.UTF8String : "none",
-			    u.path.UTF8String != NULL ? u.path.UTF8String : "none",
-			    status, rx, ed, ec);
+			if (g_is_preferences) {
+				rw_log("redwood_store[Preferences]: request #%u host=%.48s status=%ld rx=%lld err=%.40s:%ld\n",
+				    idx, u.host.UTF8String != NULL ? u.host.UTF8String : "none",
+				    status, rx, ed, ec);
+			} else {
+				rw_log("redwood_store[AppStore]: url #%u host=%.48s path=%.64s status=%ld rx=%lld err=%.40s:%ld\n",
+				    idx,
+				    u.host.UTF8String != NULL ? u.host.UTF8String : "none",
+				    u.path.UTF8String != NULL ? u.path.UTF8String : "none",
+				    status, rx, ed, ec);
+			}
 		}
 	}
 	if (orig_as_url_finish != NULL) {
@@ -6661,7 +6667,7 @@ install_store_hooks(void)
 		}
 	}
 	static bool done_as_url = false;
-	if (g_is_appstore && !done_as_url) {
+	if ((g_is_appstore || g_is_preferences) && !done_as_url) {
 		Class tc = objc_getClass("__NSCFLocalSessionTask");
 		Method m = tc != Nil ? class_getInstanceMethod(tc, sel_registerName("_onqueue_didFinishWithError:")) : NULL;
 		if (m != NULL && method_getNumberOfArguments(m) == 3 &&
@@ -6669,7 +6675,7 @@ install_store_hooks(void)
 			done_as_url = rw_hook_method("__NSCFLocalSessionTask", "_onqueue_didFinishWithError:",
 			    false, (IMP)hook_as_url_finish, (IMP *)&orig_as_url_finish);
 			if (done_as_url) {
-				rw_log("redwood_store[AppStore]: __NSCFLocalSessionTask finish trace armed\n");
+				rw_log("redwood_store[%s]: __NSCFLocalSessionTask finish trace armed\n", g_proc);
 			}
 		}
 	}
