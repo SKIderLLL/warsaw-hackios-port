@@ -6342,7 +6342,7 @@ hook_fetch_media_token(id self, SEL _cmd)
 				pthread_mutex_unlock(&g_token_mu);
 
 				if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
-					id made = rw_make_media_token();
+					id made = have_tok ? rw_make_media_token() : nil;
 					rw_log("redwood_store[AppStore]: fetchMediaToken fallback have_api_tok=%d made=%d\n",
 					    have_tok ? 1 : 0, made != nil ? 1 : 0);
 					if (made != nil) {
