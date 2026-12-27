@@ -9562,6 +9562,7 @@ rw_dict_set_key_ci(NSMutableDictionary *dict, NSString *key, id val)
 static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
 static _Thread_local int t_in_aias_hook = 0;
 static uint32_t g_aias_gsa_log_cnt = 0;
+static uint32_t g_aias_ret_log_cnt = 0;
 
 static id
 hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
@@ -9656,10 +9657,27 @@ hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
 			t_in_aias_hook--;
 		}
 	}
-	return orig_fn != NULL
+	id result = orig_fn != NULL
 	    ? orig_fn(self, _cmd, url, effData, effClientInfo, proxiedClientInfo,
 	          companionClientInfo, teamId, clientId, effAddHdrs)
 	    : nil;
+	if (g_is_akd && [url isKindOfClass:[NSURL class]] &&
+	    rw_url_is_gsa_host([(NSURL *)url absoluteString].UTF8String) &&
+	    __atomic_fetch_add(&g_aias_ret_log_cnt, 1u, __ATOMIC_RELAXED) < 12u) {
+		const char *cls = result != nil ? object_getClassName(result) : "nil";
+		long status = [result isKindOfClass:[NSHTTPURLResponse class]]
+		    ? (long)[(NSHTTPURLResponse *)result statusCode] : 0;
+		const char *ed = "none";
+		long ec = 0;
+		if ([result isKindOfClass:[NSError class]]) {
+			NSError *ne = (NSError *)result;
+			ed = ne.domain.UTF8String != NULL ? ne.domain.UTF8String : "NSError";
+			ec = (long)ne.code;
+		}
+		rw_log("redwood_store[akd]: AIASSession GSA return class=%.48s status=%ld err=%.40s:%ld\n",
+		    cls != NULL ? cls : "unknown", status, ed, ec);
+	}
+	return result;
 }
 
 /*
