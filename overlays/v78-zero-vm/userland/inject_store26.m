@@ -10076,22 +10076,34 @@ rw_nac_write_all(int fd, const void *buf, size_t len)
 }
 
 static NSData *
+rw_nac_bridge_fail(const char *stage, int error_code, size_t body_len)
+{
+	rw_aa_login_diag_append("NACBridgeFail", stage, (long)error_code, (long)body_len, 0);
+	if (g_store_verbose) {
+		rw_log("redwood_store[%s]: NAC bridge failed stage=%.32s err=%d body=%zu\n",
+		    g_proc, stage != NULL ? stage : "unknown", error_code, body_len);
+	}
+	return nil;
+}
+
+static NSData *
 rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 {
 	if (conf == NULL || !conf->bridge_enabled || conf->port == 0u || conf->nonce[0] == '\0' ||
 	    body == nil || body.length == 0u || body.length > RW_NAC_SIGNER_MAX_BODY_BYTES) {
-		return nil;
+		return rw_nac_bridge_fail("config", EINVAL, body != nil ? body.length : 0u);
 	}
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
-		return nil;
+		return rw_nac_bridge_fail("socket", errno, body.length);
 	}
 	int one = 1;
 	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 	int flags = fcntl(fd, F_GETFL, 0);
 	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+		int saved_errno = errno;
 		close(fd);
-		return nil;
+		return rw_nac_bridge_fail("fcntl_nonblock", saved_errno, body.length);
 	}
 
 	struct sockaddr_in addr;
@@ -10104,8 +10116,9 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
 	if (rc != 0) {
 		if (errno != EINPROGRESS) {
+			int saved_errno = errno;
 			close(fd);
-			return nil;
+			return rw_nac_bridge_fail("connect", saved_errno, body.length);
 		}
 		struct pollfd pfd;
 		pfd.fd = fd;
@@ -10118,13 +10131,15 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 		int so_err = 0;
 		socklen_t so_len = sizeof(so_err);
 		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+			int saved_errno = pr == 0 ? ETIMEDOUT : (so_err != 0 ? so_err : errno);
 			close(fd);
-			return nil;
+			return rw_nac_bridge_fail("connect_poll", saved_errno, body.length);
 		}
 	}
 	if (fcntl(fd, F_SETFL, flags) != 0) {
+		int saved_errno = errno;
 		close(fd);
-		return nil;
+		return rw_nac_bridge_fail("fcntl_blocking", saved_errno, body.length);
 	}
 	struct timeval snd_tv = { 5, 0 };
 	struct timeval rcv_tv = { 6, 0 };
@@ -10136,7 +10151,7 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 	NSString *bodyEnc = [body base64EncodedStringWithOptions:0];
 	if (nonceStr == nil || bodyEnc == nil) {
 		close(fd);
-		return nil;
+		return rw_nac_bridge_fail("encode_request", EINVAL, body.length);
 	}
 	NSDictionary *reqObj = @{
 		@"op": @"nac-sign",
@@ -10147,35 +10162,38 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 	NSData *wireReq = [NSJSONSerialization dataWithJSONObject:reqObj options:0 error:nil];
 	if (wireReq == nil || wireReq.length == 0u || wireReq.length > 1500000u) {
 		close(fd);
-		return nil;
+		return rw_nac_bridge_fail("serialize_request", EINVAL, body.length);
 	}
 	uint32_t reqLenNet = htonl((uint32_t)wireReq.length);
 	if (!rw_nac_write_all(fd, &reqLenNet, sizeof(reqLenNet)) ||
 	    !rw_nac_write_all(fd, wireReq.bytes, wireReq.length)) {
+		int saved_errno = errno;
 		close(fd);
-		return nil;
+		return rw_nac_bridge_fail("write_request", saved_errno, body.length);
 	}
 
 	uint32_t repLenNet = 0u;
 	if (!rw_nac_read_all(fd, &repLenNet, sizeof(repLenNet))) {
+		int saved_errno = errno;
 		close(fd);
-		return nil;
+		return rw_nac_bridge_fail("read_header", saved_errno, body.length);
 	}
 	uint32_t repLen = ntohl(repLenNet);
 	if (repLen == 0u || repLen > RW_NAC_SIGNER_MAX_REPLY_BYTES) {
 		close(fd);
-		return nil;
+		return rw_nac_bridge_fail("reply_length", (int)repLen, body.length);
 	}
 	NSMutableData *wireRep = [NSMutableData dataWithLength:repLen];
 	if (wireRep == nil || !rw_nac_read_all(fd, wireRep.mutableBytes, repLen)) {
+		int saved_errno = errno;
 		close(fd);
-		return nil;
+		return rw_nac_bridge_fail("read_reply", saved_errno, body.length);
 	}
 	close(fd);
 
 	id parsed = [NSJSONSerialization JSONObjectWithData:wireRep options:0 error:nil];
 	if (![parsed isKindOfClass:[NSDictionary class]]) {
-		return nil;
+		return rw_nac_bridge_fail("parse_reply", EINVAL, body.length);
 	}
 	NSDictionary *rep = (NSDictionary *)parsed;
 	id repNonce = rep[@"nonce"];
@@ -10184,11 +10202,11 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 	if (![repNonce isKindOfClass:[NSString class]] || ![(NSString *)repNonce isEqualToString:nonceStr] ||
 	    ![repReq isKindOfClass:[NSNumber class]] || [(NSNumber *)repReq unsignedLongLongValue] != req_id ||
 	    ![repSig isKindOfClass:[NSString class]] || [(NSString *)repSig length] == 0u) {
-		return nil;
+		return rw_nac_bridge_fail("reply_fields", EPROTO, body.length);
 	}
 	NSData *outSig = [[NSData alloc] initWithBase64EncodedString:(NSString *)repSig options:0];
 	if (outSig == nil || outSig.length == 0u || outSig.length > 16384u) {
-		return nil;
+		return rw_nac_bridge_fail("decode_signature", EINVAL, body.length);
 	}
 	return outSig;
 }
