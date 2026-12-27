@@ -6506,7 +6506,8 @@ hook_as_url_finish(id self, SEL _cmd, id error)
 			    ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(response)) : nil;
 			long status = [resp isKindOfClass:[NSHTTPURLResponse class]]
 			    ? (long)[(NSHTTPURLResponse *)resp statusCode] : 0;
-			const char *safe_path = g_is_preferences && [u.host isEqualToString:@"gsa.apple.com"]
+			const char *safe_path = (g_is_preferences || g_is_akd) &&
+			    [u.host isEqualToString:@"gsa.apple.com"]
 			    ? rw_as_diag_path_class(u) : "none";
 			const char *retry_after = "none";
 			if ([resp isKindOfClass:[NSHTTPURLResponse class]] &&
@@ -6522,9 +6523,9 @@ hook_as_url_finish(id self, SEL _cmd, id error)
 				if (ne.domain.UTF8String != NULL) ed = ne.domain.UTF8String;
 				ec = (long)ne.code;
 			}
-			if (g_is_preferences) {
-				rw_log("redwood_store[Preferences]: request #%u host=%.48s path=%s status=%ld rx=%lld retry_after=%s err=%.40s:%ld\n",
-				    idx, u.host.UTF8String != NULL ? u.host.UTF8String : "none", safe_path,
+			if (g_is_preferences || g_is_akd) {
+				rw_log("redwood_store[%s]: request #%u host=%.48s path=%s status=%ld rx=%lld retry_after=%s err=%.40s:%ld\n",
+				    g_proc, idx, u.host.UTF8String != NULL ? u.host.UTF8String : "none", safe_path,
 				    status, rx, retry_after, ed, ec);
 			} else {
 				rw_log("redwood_store[AppStore]: url #%u host=%.48s path=%.64s status=%ld rx=%lld err=%.40s:%ld\n",
@@ -6544,7 +6545,7 @@ static bool g_as_url_finish_installed = false;
 static void
 install_as_url_finish_trace(void)
 {
-	if ((!g_is_appstore && !g_is_preferences) || g_as_url_finish_installed) {
+	if ((!g_is_appstore && !g_is_preferences && !g_is_akd) || g_as_url_finish_installed) {
 		return;
 	}
 	Class tc = objc_getClass("__NSCFLocalSessionTask");
@@ -11180,6 +11181,7 @@ static bool g_wants_vfx = false;
 static void
 install_anisette_hooks(void)
 {
+	install_as_url_finish_trace();
 	static bool done_nat = false;
 	static bool done_svc = false;
 	static bool done_apc = false;
