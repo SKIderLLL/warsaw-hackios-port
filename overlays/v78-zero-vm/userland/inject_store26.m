@@ -10078,7 +10078,7 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 		pfd.revents = 0;
 		int pr;
 		do {
-			pr = poll(&pfd, 1, 2000);
+			pr = poll(&pfd, 1, 1000);
 		} while (pr < 0 && errno == EINTR);
 		int so_err = 0;
 		socklen_t so_len = sizeof(so_err);
@@ -10092,7 +10092,7 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 		return nil;
 	}
 	struct timeval snd_tv = { 5, 0 };
-	struct timeval rcv_tv = { 45, 0 };
+	struct timeval rcv_tv = { 6, 0 };
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
 
@@ -10177,14 +10177,24 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 		rw_nac_signer_conf_t confCopy = conf;
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			@autoreleasepool {
-				NSData *outSig = rw_nac_bridge_sign(&confCopy, bodyCopy);
+				NSData *outSig = nil;
+				int attempts = 0;
+				while (attempts < 3 && outSig == nil) {
+					attempts++;
+					outSig = rw_nac_bridge_sign(&confCopy, bodyCopy);
+					if (outSig == nil && attempts < 3) {
+						struct timespec retry_delay = { 0, attempts == 1 ? 250000000L : 750000000L };
+						while (nanosleep(&retry_delay, &retry_delay) != 0 && errno == EINTR) {
+						}
+					}
+				}
 				if (outSig != nil) {
 					rw_cb_ok(&g_nac_cb_mu, &g_nac_cb);
 					rw_aa_login_diag_append("AAAbsintheBridge", "absinthe_sign",
 					    1L, (long)in_len, (int)outSig.length);
 					if (diag && __atomic_fetch_add(&g_nac_diag_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
-						rw_log("redwood_store[%s]: AAAbsintheSigner bridge OK (in_len=%zu out_len=%lu)\n",
-						    g_proc, in_len, (unsigned long)outSig.length);
+						rw_log("redwood_store[%s]: AAAbsintheSigner bridge OK (attempts=%d in_len=%zu out_len=%lu)\n",
+						    g_proc, attempts, in_len, (unsigned long)outSig.length);
 					}
 					cb(outSig, nil);
 					return;
