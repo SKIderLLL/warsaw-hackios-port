@@ -6478,6 +6478,16 @@ hook_shim_bagVal(id self, SEL _cmd, id key, NSInteger valType)
 static void (*orig_as_url_finish)(id, SEL, id);
 static uint32_t g_as_url_finish_cnt = 0u;
 
+static const char *
+rw_as_diag_path_class(NSURL *url)
+{
+	if (![url isKindOfClass:[NSURL class]]) return "none";
+	NSString *path = url.path;
+	if ([path isEqualToString:@"/grandslam/GsService2/lookup"]) return "grandslam_lookup";
+	if ([path hasPrefix:@"/grandslam/GsService2/"]) return "grandslam_other";
+	return "other";
+}
+
 static void
 hook_as_url_finish(id self, SEL _cmd, id error)
 {
@@ -6492,6 +6502,13 @@ hook_as_url_finish(id self, SEL _cmd, id error)
 			    ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(response)) : nil;
 			long status = [resp isKindOfClass:[NSHTTPURLResponse class]]
 			    ? (long)[(NSHTTPURLResponse *)resp statusCode] : 0;
+			const char *safe_path = g_is_preferences && [u.host isEqualToString:@"gsa.apple.com"]
+			    ? rw_as_diag_path_class(u) : "none";
+			const char *retry_after = "none";
+			if ([resp isKindOfClass:[NSHTTPURLResponse class]] &&
+			    [(NSHTTPURLResponse *)resp valueForHTTPHeaderField:@"Retry-After"] != nil) {
+				retry_after = "present";
+			}
 			long long rx = [self respondsToSelector:sel_registerName("countOfBytesReceived")]
 			    ? ((long long (*)(id, SEL))objc_msgSend)(self, sel_registerName("countOfBytesReceived")) : 0;
 			const char *ed = "none";
@@ -6502,9 +6519,9 @@ hook_as_url_finish(id self, SEL _cmd, id error)
 				ec = (long)ne.code;
 			}
 			if (g_is_preferences) {
-				rw_log("redwood_store[Preferences]: request #%u host=%.48s status=%ld rx=%lld err=%.40s:%ld\n",
-				    idx, u.host.UTF8String != NULL ? u.host.UTF8String : "none",
-				    status, rx, ed, ec);
+				rw_log("redwood_store[Preferences]: request #%u host=%.48s path=%s status=%ld rx=%lld retry_after=%s err=%.40s:%ld\n",
+				    idx, u.host.UTF8String != NULL ? u.host.UTF8String : "none", safe_path,
+				    status, rx, retry_after, ed, ec);
 			} else {
 				rw_log("redwood_store[AppStore]: url #%u host=%.48s path=%.64s status=%ld rx=%lld err=%.40s:%ld\n",
 				    idx,
