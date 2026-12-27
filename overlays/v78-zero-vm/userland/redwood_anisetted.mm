@@ -1666,16 +1666,21 @@ struct AnisetteState {
 		}
 	}
 
+	int64_t last_provision_ok_ms = 0LL;
+
 	bool provision_locked(bool force_reset) {
-		if (force_reset) {
-			profile.reset();
-			unlink(prof_path().c_str());
-			rw_ani_backoff_on_success(&gsa_backoff);
-		}
-		if (profile) return true;
 		int64_t now_ms = rw_ani_monotonic_ms();
+		if (force_reset && profile && last_provision_ok_ms > 0LL && (now_ms - last_provision_ok_ms) < 60000LL) {
+			fprintf(stderr, "[redwood_anisetted] reprovision rate-limited (age=%lld ms), keeping cached profile\n",
+			    (long long)(now_ms - last_provision_ok_ms));
+			return true;
+		}
+		if (!force_reset && profile) return true;
 		if (!force_reset && rw_ani_backoff_is_open(&gsa_backoff, now_ms)) {
 			return false;
+		}
+		if (force_reset) {
+			rw_ani_backoff_on_success(&gsa_backoff);
 		}
 
 		(void)mkdir("/private/var/hakios_sapd", 0755);
@@ -1777,6 +1782,7 @@ struct AnisetteState {
 			(void)save_meta_locked();
 			(void)atomic_write_file(prof_path(), blob.data(), blob.size(), 0600);
 			profile = std::make_unique<apple_auth::Profile>(std::move(p));
+			last_provision_ok_ms = rw_ani_monotonic_ms();
 			rw_ani_backoff_on_success(&gsa_backoff);
 			fprintf(stderr, "[redwood_anisetted] provisioned OK (blob=%zu B, rinfo=%s)\n",
 			    blob.size(), routing_info.c_str());
@@ -4009,6 +4015,11 @@ main(int argc, char **argv)
 
 	g_fpdec.start();
 
+	static volatile int active_workers = 0;
+	struct ani_conn_arg {
+		int fd;
+		volatile int *active;
+	};
 	while (!g_stop) {
 		struct pollfd pfd;
 		pfd.fd = lfd;
@@ -4029,6 +4040,26 @@ main(int argc, char **argv)
 			continue;
 		}
 		rw_set_socket_flags(cfd);
+		if (__atomic_fetch_add(&active_workers, 1, __ATOMIC_ACQ_REL) < 8) {
+			auto *carg = new (std::nothrow) ani_conn_arg{ cfd, &active_workers };
+			pthread_t wtid;
+			if (carg != nullptr && pthread_create(&wtid, NULL, [](void *arg) -> void * {
+				auto *ca = static_cast<ani_conn_arg *>(arg);
+				int fd = ca->fd;
+				volatile int *cnt = ca->active;
+				delete ca;
+				@autoreleasepool {
+					handle_client(fd);
+				}
+				__atomic_fetch_sub(cnt, 1, __ATOMIC_RELEASE);
+				return NULL;
+			}, carg) == 0) {
+				pthread_detach(wtid);
+				continue;
+			}
+			delete carg;
+		}
+		__atomic_fetch_sub(&active_workers, 1, __ATOMIC_RELEASE);
 		handle_client(cfd);
 	}
 

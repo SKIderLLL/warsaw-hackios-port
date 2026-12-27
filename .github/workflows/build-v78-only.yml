@@ -1,0 +1,68 @@
+name: Build v78 Zero-VM Binaries Only (macOS)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: warsaw-v78-only-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-v78:
+    name: Build v78 zero-VM binaries/dylibs (fast, no IPSW)
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout warsaw-port
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26.6 and verify iOS SDK
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK version: ${SDK_VERSION}"
+          case "${SDK_VERSION}" in
+            26.*) ;;
+            *) echo "ERROR: expected iOS 26 SDK, got ${SDK_VERSION}" >&2; exit 1 ;;
+          esac
+
+      - name: Install build tools for v78 deps (cache miss fallback)
+        run: |
+          brew install cmake ninja || true
+
+      - name: Cache v78 zero-VM static deps (apple-auth, mbedtls, unicorn, iOSStore)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/v78-deps
+          key: v78-deps-macos15-aa98c862f-mb107ea89-uc211-is9883225-${{ hashFiles('overlays/v78-zero-vm/userland/build_v78_deps_macos.sh') }}
+
+      - name: Build & pack v78 zero-VM overlay root
+        run: |
+          set -euo pipefail
+          chmod +x "$GITHUB_WORKSPACE/overlays/v78-zero-vm/userland/"*.sh
+          mkdir -p "$RUNNER_TEMP/v78-root/etc" "$RUNNER_TEMP/artifacts"
+          OUT_DIR="$RUNNER_TEMP/v78-deps" \
+            bash "$GITHUB_WORKSPACE/overlays/v78-zero-vm/userland/build_v78_deps_macos.sh" \
+            2>&1 | tee "$RUNNER_TEMP/artifacts/v78-deps-build.log"
+          bash "$GITHUB_WORKSPACE/overlays/v78-zero-vm/userland/build_v78_userland.sh" \
+            "$RUNNER_TEMP/v78-root" \
+            "$RUNNER_TEMP/v78-deps" \
+            2>&1 | tee "$RUNNER_TEMP/artifacts/v78-userland-build.log"
+          tar -czf "$RUNNER_TEMP/artifacts/v78-overlay.tar.gz" -C "$RUNNER_TEMP/v78-root" .
+          (cd "$RUNNER_TEMP/artifacts" && shasum -a 256 * > SHA256SUMS.txt)
+          ls -lh "$RUNNER_TEMP/artifacts"
+
+      - name: Publish v78-only release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ci-v78-r${{ github.run_number }}"
+          gh release create "$TAG" "$RUNNER_TEMP/artifacts"/* \
+            --title "CI v78-only: $TAG" \
+            --notes "Fast v78 zero-VM overlay build (${{ github.sha }})" \
+            --prerelease

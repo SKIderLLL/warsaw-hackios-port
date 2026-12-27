@@ -4280,6 +4280,76 @@ rw_sapd_sign(NSData *data)
 	return (status == 200 && body.length > 0) ? body : nil;
 }
 
+static uint32_t g_appstore_diag_cnt = 0u;
+static uint32_t g_appstore_mescal_diag_cnt = 0u;
+
+static void
+rw_log_appstore_http(const char *tag, NSURL *u, id result, id error)
+{
+	if (!g_is_appstore) {
+		return;
+	}
+	uint32_t idx = __atomic_fetch_add(&g_appstore_diag_cnt, 1u, __ATOMIC_RELAXED);
+	if (idx >= 80u) {
+		return;
+	}
+	NSString *host = u.host;
+	NSString *path = u.path;
+	long status = 0;
+	size_t blen = 0u;
+	if (result != nil) {
+		if ([result respondsToSelector:sel_registerName("response")]) {
+			id resp = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response"));
+			if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+				status = (long)[(NSHTTPURLResponse *)resp statusCode];
+			}
+		}
+		if ([result respondsToSelector:sel_registerName("data")]) {
+			NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
+			if ([d isKindOfClass:[NSData class]]) {
+				blen = d.length;
+			}
+		}
+	}
+	const char *ed = "none";
+	long ec = 0;
+	if ([error isKindOfClass:[NSError class]]) {
+		NSError *ne = (NSError *)error;
+		if (ne.domain.UTF8String != NULL) {
+			ed = ne.domain.UTF8String;
+		}
+		ec = (long)ne.code;
+	}
+	rw_log("redwood_store[AppStore]: %s #%u host=%.48s path=%.64s status=%ld bytes=%zu err=%.40s:%ld\n",
+	    tag != NULL ? tag : "http", idx,
+	    host.UTF8String != NULL ? host.UTF8String : "none",
+	    path.UTF8String != NULL ? path.UTF8String : "none",
+	    status, blen, ed, ec);
+}
+
+static void
+rw_log_appstore_mescal_fail(const char *tag, id error)
+{
+	if (!g_is_appstore) {
+		return;
+	}
+	uint32_t idx = __atomic_fetch_add(&g_appstore_mescal_diag_cnt, 1u, __ATOMIC_RELAXED);
+	if (idx >= 12u) {
+		return;
+	}
+	const char *ed = "none";
+	long ec = 0;
+	if ([error isKindOfClass:[NSError class]]) {
+		NSError *ne = (NSError *)error;
+		if (ne.domain.UTF8String != NULL) {
+			ed = ne.domain.UTF8String;
+		}
+		ec = (long)ne.code;
+	}
+	rw_log("redwood_store[AppStore]: mescal %s #%u err=%.40s:%ld\n",
+	    tag != NULL ? tag : "op", idx, ed, ec);
+}
+
 static id (*orig_mescal_session_signErr)(id, SEL, id, id, NSError *__autoreleasing *);
 static id
 hook_mescal_session_signErr(id self, SEL _cmd, id data, id bag, NSError *__autoreleasing *error)
@@ -4293,7 +4363,15 @@ hook_mescal_session_signErr(id self, SEL _cmd, id data, id bag, NSError *__autor
 		}
 		return sig;
 	}
-	return orig_mescal_session_signErr != NULL ? orig_mescal_session_signErr(self, _cmd, data, bag, error) : nil;
+	NSError *localErr = nil;
+	id res = orig_mescal_session_signErr != NULL ? orig_mescal_session_signErr(self, _cmd, data, bag, &localErr) : nil;
+	if (res == nil || localErr != nil) {
+		rw_log_appstore_mescal_fail("signErr", localErr);
+	}
+	if (error != NULL) {
+		*error = localErr;
+	}
+	return res;
 }
 
 static id (*orig_mescal_session_signBag)(id, SEL, id, id);
@@ -4310,7 +4388,15 @@ hook_mescal_session_signBag(id self, SEL _cmd, id data, id bag)
 			return p;
 		}
 	}
-	return orig_mescal_session_signBag != NULL ? orig_mescal_session_signBag(self, _cmd, data, bag) : nil;
+	id p = orig_mescal_session_signBag != NULL ? orig_mescal_session_signBag(self, _cmd, data, bag) : nil;
+	if (g_is_appstore && p != nil && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(p, sel_registerName("addFinishBlock:"), ^(id r, id e) {
+			if (r == nil || e != nil) {
+				rw_log_appstore_mescal_fail("signBag", e);
+			}
+		});
+	}
+	return p;
 }
 
 static id (*orig_mescal_sigPromise)(id, SEL, id, NSInteger, id);
@@ -4327,7 +4413,15 @@ hook_mescal_sigPromise(id self, SEL _cmd, id data, NSInteger type, id bag)
 			return p;
 		}
 	}
-	return orig_mescal_sigPromise != NULL ? orig_mescal_sigPromise(self, _cmd, data, type, bag) : nil;
+	id p = orig_mescal_sigPromise != NULL ? orig_mescal_sigPromise(self, _cmd, data, type, bag) : nil;
+	if (g_is_appstore && p != nil && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
+		((void (*)(id, SEL, id))objc_msgSend)(p, sel_registerName("addFinishBlock:"), ^(id r, id e) {
+			if (r == nil || e != nil) {
+				rw_log_appstore_mescal_fail("sigPromise", e);
+			}
+		});
+	}
+	return p;
 }
 
 static id (*orig_fp_signData)(id, SEL, id, NSError *__autoreleasing *);
@@ -6078,6 +6172,7 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
 	NSString *us = u.absoluteString;
 	bool want_api_tok = (us != nil && [us containsString:@"apiToken"]);
+	bool want_appstore_log = g_is_appstore;
 	bool want_dd_cap = false;
 	if (g_is_appstored) {
 		rw_dd_capture_request_headers(req);
@@ -6086,7 +6181,7 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 			want_dd_cap = true;
 		}
 	}
-	if ((want_api_tok || want_dd_cap) && h2 != nil) {
+	if ((want_api_tok || want_dd_cap || want_appstore_log) && h2 != nil) {
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
 		void (^wrapped)(id, id) = ^(id result, id error) {
 			if (want_api_tok && result != nil && [result respondsToSelector:sel_registerName("data")]) {
@@ -6095,6 +6190,9 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 			}
 			if (want_dd_cap && result != nil) {
 				rw_dd_capture_response_cookies(result);
+			}
+			if (want_appstore_log) {
+				rw_log_appstore_http("ams", u, result, error);
 			}
 			origDone(result, error);
 		};
@@ -6133,6 +6231,7 @@ hook_sess_create4(id self, SEL _cmd, id req, id activity, id h1, id h2)
 	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
 	NSString *us = u.absoluteString;
 	bool want_api_tok = (us != nil && [us containsString:@"apiToken"]);
+	bool want_appstore_log = g_is_appstore;
 	bool want_dd_cap = false;
 	if (g_is_appstored) {
 		rw_dd_capture_request_headers(req);
@@ -6141,7 +6240,7 @@ hook_sess_create4(id self, SEL _cmd, id req, id activity, id h1, id h2)
 			want_dd_cap = true;
 		}
 	}
-	if ((want_api_tok || want_dd_cap) && h2 != nil) {
+	if ((want_api_tok || want_dd_cap || want_appstore_log) && h2 != nil) {
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
 		void (^wrapped)(id, id) = ^(id result, id error) {
 			if (want_api_tok && result != nil && [result respondsToSelector:sel_registerName("data")]) {
@@ -6150,6 +6249,9 @@ hook_sess_create4(id self, SEL _cmd, id req, id activity, id h1, id h2)
 			}
 			if (want_dd_cap && result != nil) {
 				rw_dd_capture_response_cookies(result);
+			}
+			if (want_appstore_log) {
+				rw_log_appstore_http("ams4", u, result, error);
 			}
 			origDone(result, error);
 		};
@@ -6168,6 +6270,7 @@ hook_sess_create4(id self, SEL _cmd, id req, id activity, id h1, id h2)
 }
 
 /* AppStore fetchMediaToken: wait cleanly on condvar for real token or storefront apiToken */
+static uint32_t g_appstore_mtok_diag_cnt = 0u;
 static id (*orig_fetch_media_token)(id, SEL);
 static id
 hook_fetch_media_token(id self, SEL _cmd)
@@ -6189,8 +6292,21 @@ hook_fetch_media_token(id self, SEL _cmd)
 			return;
 		}
 		if (result != nil) {
+			if (__atomic_fetch_add(&g_appstore_mtok_diag_cnt, 1u, __ATOMIC_RELAXED) < 10u) {
+				rw_log("redwood_store[AppStore]: fetchMediaToken real_ok=1\n");
+			}
 			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
 		} else {
+			if (__atomic_fetch_add(&g_appstore_mtok_diag_cnt, 1u, __ATOMIC_RELAXED) < 10u) {
+				const char *ed = "none";
+				long ec = 0;
+				if ([error isKindOfClass:[NSError class]]) {
+					NSError *ne = (NSError *)error;
+					if (ne.domain.UTF8String != NULL) ed = ne.domain.UTF8String;
+					ec = (long)ne.code;
+				}
+				rw_log("redwood_store[AppStore]: fetchMediaToken real_ok=0 err=%.40s:%ld (waiting apiToken)\n", ed, ec);
+			}
 			/* Wait up to 12s on condvar (monotonic relative on Apple) for storefront apiToken */
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
 				int64_t end_ms = rw_monotonic_ms() + 12000LL;
@@ -6222,10 +6338,13 @@ hook_fetch_media_token(id self, SEL _cmd)
 					}
 #endif
 				}
+				bool have_tok = (g_api_token[0] != '\0');
 				pthread_mutex_unlock(&g_token_mu);
 
 				if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
 					id made = rw_make_media_token();
+					rw_log("redwood_store[AppStore]: fetchMediaToken fallback have_api_tok=%d made=%d\n",
+					    have_tok ? 1 : 0, made != nil ? 1 : 0);
 					if (made != nil) {
 						((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
 					} else if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
@@ -6354,6 +6473,44 @@ hook_shim_bagVal(id self, SEL _cmd, id key, NSInteger valType)
 		return rw_absinthe_array();
 	}
 	return r;
+}
+
+static void (*orig_as_url_finish)(id, SEL, id);
+static uint32_t g_as_url_finish_cnt = 0u;
+
+static void
+hook_as_url_finish(id self, SEL _cmd, id error)
+{
+	if (g_is_appstore) {
+		uint32_t idx = __atomic_fetch_add(&g_as_url_finish_cnt, 1u, __ATOMIC_RELAXED);
+		if (idx < 80u) {
+			id req = [self respondsToSelector:sel_registerName("originalRequest")]
+			    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("originalRequest")) : nil;
+			NSURL *u = [req respondsToSelector:@selector(URL)]
+			    ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
+			id resp = [self respondsToSelector:@selector(response)]
+			    ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(response)) : nil;
+			long status = [resp isKindOfClass:[NSHTTPURLResponse class]]
+			    ? (long)[(NSHTTPURLResponse *)resp statusCode] : 0;
+			long long rx = [self respondsToSelector:sel_registerName("countOfBytesReceived")]
+			    ? ((long long (*)(id, SEL))objc_msgSend)(self, sel_registerName("countOfBytesReceived")) : 0;
+			const char *ed = "none";
+			long ec = 0;
+			if ([error isKindOfClass:[NSError class]]) {
+				NSError *ne = (NSError *)error;
+				if (ne.domain.UTF8String != NULL) ed = ne.domain.UTF8String;
+				ec = (long)ne.code;
+			}
+			rw_log("redwood_store[AppStore]: url #%u host=%.48s path=%.64s status=%ld rx=%lld err=%.40s:%ld\n",
+			    idx,
+			    u.host.UTF8String != NULL ? u.host.UTF8String : "none",
+			    u.path.UTF8String != NULL ? u.path.UTF8String : "none",
+			    status, rx, ed, ec);
+		}
+	}
+	if (orig_as_url_finish != NULL) {
+		orig_as_url_finish(self, _cmd, error);
+	}
 }
 
 static NSInteger (*orig_ams_reverse_push_enabled)(id, SEL);
@@ -6500,6 +6657,19 @@ install_store_hooks(void)
 			rw_record_boot_hooks(RW_GRP_ASD, 1);
 			if (g_store_verbose) {
 				rw_log("redwood_store[%s]: ASDPurchaseManager purchase trace armed\n", g_proc);
+			}
+		}
+	}
+	static bool done_as_url = false;
+	if (g_is_appstore && !done_as_url) {
+		Class tc = objc_getClass("__NSCFLocalSessionTask");
+		Method m = tc != Nil ? class_getInstanceMethod(tc, sel_registerName("_onqueue_didFinishWithError:")) : NULL;
+		if (m != NULL && method_getNumberOfArguments(m) == 3 &&
+		    method_getTypeEncoding(m) != NULL && strcmp(method_getTypeEncoding(m), "v24@0:8@16") == 0) {
+			done_as_url = rw_hook_method("__NSCFLocalSessionTask", "_onqueue_didFinishWithError:",
+			    false, (IMP)hook_as_url_finish, (IMP *)&orig_as_url_finish);
+			if (done_as_url) {
+				rw_log("redwood_store[AppStore]: __NSCFLocalSessionTask finish trace armed\n");
 			}
 		}
 	}
@@ -7442,7 +7612,11 @@ rw_trigger_anisette_reprovision(const char *reason)
 {
 	int64_t now_ms = rw_monotonic_ms();
 	int64_t last_ms = __atomic_load_n(&g_ani_reprov_last_ms, __ATOMIC_ACQUIRE);
-	if (!rw_anisette_reprov_cooldown_allow(now_ms, last_ms, 15000LL)) {
+	if (!rw_anisette_reprov_cooldown_allow(now_ms, last_ms, 60000LL)) {
+		if (__atomic_fetch_add(&g_ani_reprov_log_cnt, 1, __ATOMIC_RELAXED) < 20) {
+			rw_log("redwood_store[%s]: Anisette /reprovision (%s) cooldown-skipped\n",
+			    g_proc, reason != NULL ? reason : "sync");
+		}
 		return rw_fetch_anisette_headers() != nil;
 	}
 	if (!__atomic_compare_exchange_n(&g_ani_reprov_last_ms, &last_ms, now_ms,
@@ -7453,7 +7627,7 @@ rw_trigger_anisette_reprovision(const char *reason)
 	NSData *resp = rw_anisette_loopback_req(@"GET", @"/reprovision", nil, nil, &st);
 	bool ok = (st == 200 && resp != nil && resp.length > 0);
 	__atomic_store_n(&g_gsa_id_cache_ts_ms, 0LL, __ATOMIC_RELEASE);
-	if (__atomic_fetch_add(&g_ani_reprov_log_cnt, 1, __ATOMIC_RELAXED) < 12) {
+	if (__atomic_fetch_add(&g_ani_reprov_log_cnt, 1, __ATOMIC_RELAXED) < 20) {
 		rw_log("redwood_store[%s]: Anisette /reprovision (%s) -> status=%ld ok=%d\n",
 		    g_proc, reason != NULL ? reason : "sync", st, ok ? 1 : 0);
 	}
