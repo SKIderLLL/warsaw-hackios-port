@@ -6484,6 +6484,10 @@ rw_as_diag_path_class(NSURL *url)
 	if (![url isKindOfClass:[NSURL class]]) return "none";
 	NSString *path = url.path;
 	if ([path isEqualToString:@"/grandslam/GsService2/lookup"]) return "grandslam_lookup";
+	if ([path hasPrefix:@"/grandslam/GsService2/lookup/"]) return "grandslam_lookup_versioned";
+	if ([path isEqualToString:@"/grandslam/GsService2/validate"]) return "grandslam_validate";
+	if ([path isEqualToString:@"/grandslam/GsService2/fetchUserInfo"]) return "grandslam_fetch_user_info";
+	if ([path isEqualToString:@"/grandslam/GsService2/fetchconfigdata"]) return "grandslam_fetch_config";
 	if ([path hasPrefix:@"/grandslam/GsService2/"]) return "grandslam_other";
 	return "other";
 }
