@@ -93,6 +93,7 @@ jobs:
           # Apply our complete 3-commit patch (4fd323cf, a1027c61, afe6ee4f)
           git -c user.name="warsaw-ci" -c user.email="warsaw-ci@local" \
             am "$GITHUB_WORKSPACE/patches/xnu-kernel-warsaw.patch"
+          git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-hud.patch"
           git log --oneline -n 5
 
       - name: Build xnuloader (loader-phone.efi + loader-payload.bin)

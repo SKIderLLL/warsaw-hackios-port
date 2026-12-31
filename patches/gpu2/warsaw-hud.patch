@@ -1,0 +1,122 @@
+--- a/xnu/files/iokit/Kernel/MiniFramebufferOverlay.h
++++ b/xnu/files/iokit/Kernel/MiniFramebufferOverlay.h
+@@ -218,6 +218,7 @@
+ 	bool drawn[2];
+ 	struct fb_pixel_mirror mirror;
+ 	uint64_t sample_at;
++	uint64_t utilization_at;
+ 	uint64_t sample_period;
+ 	uint64_t last_gpu_us;
+ 	uint64_t cpu_idle[FB_OVERLAY_MAX_CPUS];
+--- a/xnu/files/iokit/Kernel/MiniFramebufferOverlay.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferOverlay.inc
+@@ -8,7 +8,7 @@
+ #include <machine/machine_routines.h>
+ #include "MiniFramebufferOverlayRender.inc"
+ 
+-static TUNABLE(uint32_t, gFBOverlay, "fb_overlay", 0);
++static TUNABLE(uint32_t, gFBOverlay, "fb_overlay", 1);
+ 
+ extern "C" bool ml_cpu_idle_time(int cpu_id, uint64_t * idle);
+ extern "C" void annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]);
+@@ -249,55 +249,56 @@
+ 	}
+ 	if (fOverlay.sample_at == 0) {
+ 		fb_overlay_prime_counters(&fOverlay);
++		fOverlay.utilization_at = now;
+ 		fOverlay.sample_at = now;
+ 		fOverlay.generation++;
+ 		return;
+ 	}
+-	span = now - fOverlay.sample_at;
+-	if (span == 0) {
+-		return;
+-	}
+-
+-	const ml_topology_info_t * topology = ml_get_topology_info();
+-	uint32_t cpus = topology != NULL ? topology->num_cpus : 0;
+-	uint64_t active = 0, possible = 0;
+-
+-	if (cpus > FB_OVERLAY_MAX_CPUS) {
+-		cpus = FB_OVERLAY_MAX_CPUS;
+-	}
+-	for (uint32_t cpu = 0; cpu < cpus; cpu++) {
+-		uint64_t idle = 0;
+-
+-		if (!ml_cpu_idle_time((int)cpu, &idle)) {
+-			fOverlay.cpu_idle_valid[cpu] = false;
+-			continue;
+-		}
+-		if (fOverlay.cpu_idle_valid[cpu]) {
+-			uint64_t idle_span = idle >= fOverlay.cpu_idle[cpu] ? idle - fOverlay.cpu_idle[cpu] : 0;
+-
+-			if (idle_span > span) {
+-				idle_span = span;
++	/* Average busy time over four HUD samples without slowing the FPS chart. */
++	span = now - fOverlay.utilization_at;
++	if (span >= 4 * fOverlay.sample_period) {
++		fOverlay.utilization_at = now;
++		const ml_topology_info_t * topology = ml_get_topology_info();
++		uint32_t cpus = topology != NULL ? topology->num_cpus : 0;
++		uint64_t active = 0, possible = 0;
++
++		if (cpus > FB_OVERLAY_MAX_CPUS) {
++			cpus = FB_OVERLAY_MAX_CPUS;
++		}
++		for (uint32_t cpu = 0; cpu < cpus; cpu++) {
++			uint64_t idle = 0;
++
++			if (!ml_cpu_idle_time((int)cpu, &idle)) {
++				fOverlay.cpu_idle_valid[cpu] = false;
++				continue;
+ 			}
+-			active += span - idle_span;
+-			possible += span;
+-		}
+-		fOverlay.cpu_idle[cpu] = idle;
+-		fOverlay.cpu_idle_valid[cpu] = true;
+-	}
+-	metrics->cpu_pct = possible != 0 ? (uint32_t)(active * 100 / possible) : 0;
+-
+-	annibale_gpu_busy_total(&gpu_us);
+-	absolutetime_to_nanoseconds(span, &span_ns);
+-	if (gpu_us >= fOverlay.last_gpu_us && span_ns >= 1000) {
+-		uint64_t span_us = span_ns / 1000;
+-		metrics->gpu_pct = (uint32_t)((gpu_us - fOverlay.last_gpu_us) * 100 / span_us);
+-		if (metrics->gpu_pct > 100) {
+-			metrics->gpu_pct = 100;
+-		}
+-	} else {
+-		metrics->gpu_pct = 0;
+-	}
+-	fOverlay.last_gpu_us = gpu_us;
++			if (fOverlay.cpu_idle_valid[cpu]) {
++				uint64_t idle_span = idle >= fOverlay.cpu_idle[cpu] ? idle - fOverlay.cpu_idle[cpu] : 0;
++
++				if (idle_span > span) {
++					idle_span = span;
++				}
++				active += span - idle_span;
++				possible += span;
++			}
++			fOverlay.cpu_idle[cpu] = idle;
++			fOverlay.cpu_idle_valid[cpu] = true;
++		}
++		metrics->cpu_pct = possible != 0 ? (uint32_t)(active * 100 / possible) : 0;
++
++		annibale_gpu_busy_total(&gpu_us);
++		absolutetime_to_nanoseconds(span, &span_ns);
++		if (gpu_us >= fOverlay.last_gpu_us && span_ns >= 1000) {
++			uint64_t span_us = span_ns / 1000;
++			metrics->gpu_pct = (uint32_t)((gpu_us - fOverlay.last_gpu_us) * 100 / span_us);
++			if (metrics->gpu_pct > 100) {
++				metrics->gpu_pct = 100;
++			}
++		} else {
++			metrics->gpu_pct = 0;
++		}
++		fOverlay.last_gpu_us = gpu_us;
++	}
+ 
+ 	annibale_cpufreq_stats(cpu_mhz, cpu_tenths);
+ 	metrics->cpu0_mhz = cpu_mhz[0];
