@@ -8372,10 +8372,11 @@ hook_fetch_media_token(id self, SEL _cmd)
 					}
 #endif
 				}
+				bool have_tok = (g_api_token[0] != '\0');
 				pthread_mutex_unlock(&g_token_mu);
 
 				if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
-					id made = rw_make_media_token();
+					id made = have_tok ? rw_make_media_token() : nil;
 					if (made != nil) {
 						((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
 					} else if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
@@ -8833,8 +8834,6 @@ install_store_hooks(void)
  * PART 3: akd protection-class compatibility (akpu/SecAccessControl -> cku)
  * ============================================================================ */
 
-static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
-static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
 static pthread_mutex_t g_kc_hook_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int t_in_sec_item = 0;
 
@@ -8865,51 +8864,56 @@ rw_adjust_kc_dict(CFDictionaryRef dict)
 	return NULL;
 }
 
-static OSStatus
-hook_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
-{
-	OSStatus (*fn)(CFDictionaryRef, CFTypeRef *) = __atomic_load_n(&orig_SecItemAdd, __ATOMIC_ACQUIRE);
-	if (fn == NULL) {
-		return errSecUnimplemented;
+#define RW_DYLD_INTERPOSE(_replacement, _replacee) \
+	__attribute__((used)) static struct { \
+		const void *replacement; \
+		const void *replacee; \
+	} _rw_interpose_##_replacee \
+	__attribute__((section("__DATA,__interpose"))) = { \
+		(const void *)(uintptr_t)&_replacement, \
+		(const void *)(uintptr_t)&_replacee \
 	}
-	if (t_in_sec_item > 0) {
-		return fn(attrs, result);
+
+static OSStatus
+rw_interpose_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
+{
+	if (!g_needs_kc_compat || t_in_sec_item > 0) {
+		return SecItemAdd(attrs, result);
 	}
 	t_in_sec_item++;
 	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
 	OSStatus st;
 	if (adj != NULL) {
-		st = fn(adj, result);
+		st = SecItemAdd(adj, result);
 		CFRelease(adj);
 	} else {
-		st = fn(attrs, result);
+		st = SecItemAdd(attrs, result);
 	}
 	t_in_sec_item--;
 	return st;
 }
 
 static OSStatus
-hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
+rw_interpose_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 {
-	OSStatus (*fn)(CFDictionaryRef, CFDictionaryRef) = __atomic_load_n(&orig_SecItemUpdate, __ATOMIC_ACQUIRE);
-	if (fn == NULL) {
-		return errSecUnimplemented;
-	}
-	if (t_in_sec_item > 0) {
-		return fn(query, attrs);
+	if (!g_needs_kc_compat || t_in_sec_item > 0) {
+		return SecItemUpdate(query, attrs);
 	}
 	t_in_sec_item++;
 	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
 	OSStatus st;
 	if (adj != NULL) {
-		st = fn(query, adj);
+		st = SecItemUpdate(query, adj);
 		CFRelease(adj);
 	} else {
-		st = fn(query, attrs);
+		st = SecItemUpdate(query, attrs);
 	}
 	t_in_sec_item--;
 	return st;
 }
+
+RW_DYLD_INTERPOSE(rw_interpose_SecItemAdd, SecItemAdd);
+RW_DYLD_INTERPOSE(rw_interpose_SecItemUpdate, SecItemUpdate);
 
 static void
 install_akd_kc_hooks(void)
@@ -8924,19 +8928,10 @@ install_akd_kc_hooks(void)
 		return;
 	}
 	kc_done = true;
-	rw_mshook_fn_t mshook = rw_resolve_mshook();
-	if (mshook == NULL) {
-		pthread_mutex_unlock(&g_kc_hook_mu);
-		rw_log("redwood_store[%s]: libsubstrate not present, skipping inline SecItem hook\n", g_proc);
-		return;
-	}
-	mshook((void *)SecItemAdd, (void *)hook_SecItemAdd, (void **)&orig_SecItemAdd);
-	mshook((void *)SecItemUpdate, (void *)hook_SecItemUpdate, (void **)&orig_SecItemUpdate);
-	__atomic_thread_fence(__ATOMIC_RELEASE);
 	pthread_mutex_unlock(&g_kc_hook_mu);
 	rw_record_boot_hooks(RW_GRP_KC, 2);
 	if (g_store_verbose) {
-		rw_log("redwood_store[%s]: installed SecItemAdd/SecItemUpdate protection-class mapping\n", g_proc);
+		rw_log("redwood_store[%s]: SecItemAdd/SecItemUpdate protection-class mapping active (DYLD_INTERPOSE)\n", g_proc);
 	}
 }
 
