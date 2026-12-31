@@ -153,7 +153,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/v78-deps
-          key: v78-deps-macos15-aa98c862f-mb107ea89-uc211-is9883225-${{ hashFiles('overlays/v78-zero-vm/userland/build_v78_deps_macos.sh') }}
+          key: v78-deps-macos26-aa-e8d4002-mb107ea89-uc211-is9883225-${{ hashFiles('overlays/v78-zero-vm/userland/build_v78_deps_macos.sh') }}
 
       - name: Build & stage v78 zero-VM userland stack into root/
         if: ${{ !inputs.skip_ipsw_extract && inputs.enable_v78_zero_vm }}

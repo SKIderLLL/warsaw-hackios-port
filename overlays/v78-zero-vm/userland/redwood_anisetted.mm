@@ -68,9 +68,9 @@ extern char **environ;
 
 #define RW_ANI_DEFAULT_PORT      6969u
 #define RW_ANI_DEFAULT_STATE_DIR "/private/var/hakios_sapd/adi"
+#define RW_ANI_PLATFORM_PATH     "/private/var/hakios_sapd/adi_platform.txt"
 #define RW_ANI_PROFILE_NAME      "adi.pb"
 #define RW_ANI_STORE_PROF_NAME   "adi.pb"
-#define RW_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 #define RW_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
 #define RW_ANI_PROV_APP_NAME     "Setup"
 #define RW_ANI_STORE_USER_AGENT  "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
@@ -78,16 +78,99 @@ extern char **environ;
 #define RW_ANI_DEFAULT_RINFO     "17106176"
 
 /* BEGIN RW_V55_ANISETTE_HTTP_LOGIC */
+#define RW_ANI_PROV_CLIENT_INFO_MAC "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define RW_ANI_PROV_CLIENT_INFO_IOS "<iPhone18,2> <iPhone OS;26.6.2;23G90> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define RW_ANI_PROV_CLIENT_INFO     RW_ANI_PROV_CLIENT_INFO_MAC
 #define RW_ANI_MAX_HDR_BYTES        4096u
 #define RW_ANI_MAX_BODY_BYTES       16384u
 #define RW_ANI_MAX_PROV_SESSIONS    16u
 #define RW_ANI_PROV_SESSION_TTL_SEC 120LL
 #define RW_ANI_MAX_MD_CACHE         16u
+#define RW_ANI_PLATFORM_MAX_BYTES   64LL
+
+typedef enum {
+	RW_ANI_PLAT_MAC    = 1,
+	RW_ANI_PLAT_IPHONE = 3,
+} rw_ani_platform_t;
 
 static inline int
 rw_ani_ascii_tolower(int c)
 {
 	return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static inline bool
+rw_ani_eq_ci(const char *s, size_t slen, const char *lit)
+{
+	size_t llen = strlen(lit);
+	if (slen != llen) return false;
+	for (size_t i = 0u; i < llen; i++) {
+		if (rw_ani_ascii_tolower((unsigned char)s[i]) != rw_ani_ascii_tolower((unsigned char)lit[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Parse /private/var/hakios_sapd/adi_platform.txt or ?platform= query:
+ *   - Default: RW_ANI_PLAT_IPHONE (native iOS ADI platform 3 from apple-auth v0.1.6).
+ *   - Explicit "mac" / "macos" -> RW_ANI_PLAT_MAC (platform 1).
+ *   - Explicit "iphone" / "ios" -> RW_ANI_PLAT_IPHONE (platform 3).
+ *   - Existing persisted Mac adi.pb files auto-detect via profile->platform() without forced relogin.
+ */
+static inline rw_ani_platform_t
+rw_ani_parse_platform_flag(const char *raw, size_t len)
+{
+	if (raw == NULL || len == 0u) {
+		return RW_ANI_PLAT_IPHONE;
+	}
+	size_t s = 0u;
+	while (s < len && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) {
+		s++;
+	}
+	if (s >= len || raw[s] == '#') {
+		return RW_ANI_PLAT_IPHONE;
+	}
+	size_t e = s;
+	while (e < len && raw[e] != '\r' && raw[e] != '\n' && raw[e] != ' ' && raw[e] != '\t') {
+		e++;
+	}
+	size_t tlen = e - s;
+	if (rw_ani_eq_ci(raw + s, tlen, "mac") || rw_ani_eq_ci(raw + s, tlen, "macos")) {
+		return RW_ANI_PLAT_MAC;
+	}
+	if (rw_ani_eq_ci(raw + s, tlen, "iphone") || rw_ani_eq_ci(raw + s, tlen, "ios")) {
+		return RW_ANI_PLAT_IPHONE;
+	}
+	return RW_ANI_PLAT_IPHONE;
+}
+
+static inline const char *
+rw_ani_client_info_for_platform(rw_ani_platform_t plat)
+{
+	return (plat == RW_ANI_PLAT_IPHONE) ? RW_ANI_PROV_CLIENT_INFO_IOS : RW_ANI_PROV_CLIENT_INFO_MAC;
+}
+
+static inline const char *
+rw_ani_platform_name(rw_ani_platform_t plat)
+{
+	return (plat == RW_ANI_PLAT_IPHONE) ? "iphone" : "mac";
+}
+
+static inline bool
+rw_ani_serial_is_valid(const char *s, size_t len)
+{
+	if (s == NULL || len < 8u || len > 32u) {
+		return false;
+	}
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		          (c >= '0' && c <= '9') || c == '-';
+		if (!ok) return false;
+	}
+	return true;
 }
 
 static inline bool
@@ -444,6 +527,101 @@ rw_ani_backoff_on_success(rw_ani_backoff_t *b)
 	if (b == NULL) return;
 	b->fail_streak = 0u;
 	b->until_ms = 0LL;
+}
+
+static inline uint32_t
+rw_ani_rotl32(uint32_t x, unsigned n)
+{
+	return (x << n) | (x >> (32u - n));
+}
+
+static inline void
+rw_ani_sha1_compress(uint32_t h[5], const uint8_t block[64])
+{
+	uint32_t w[80];
+	for (size_t i = 0u; i < 16u; i++) {
+		w[i] = ((uint32_t)block[i * 4u] << 24) |
+		       ((uint32_t)block[i * 4u + 1u] << 16) |
+		       ((uint32_t)block[i * 4u + 2u] << 8) |
+		       ((uint32_t)block[i * 4u + 3u]);
+	}
+	for (size_t i = 16u; i < 80u; i++) {
+		w[i] = rw_ani_rotl32(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+	}
+	uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+	for (size_t i = 0u; i < 80u; i++) {
+		uint32_t f, k;
+		if (i < 20u) {
+			f = (b & c) | ((~b) & d);
+			k = 0x5A827999u;
+		} else if (i < 40u) {
+			f = b ^ c ^ d;
+			k = 0x6ED9EBA1u;
+		} else if (i < 60u) {
+			f = (b & c) | (b & d) | (c & d);
+			k = 0x8F1BBCDCu;
+		} else {
+			f = b ^ c ^ d;
+			k = 0xCA62C1D6u;
+		}
+		uint32_t tmp = rw_ani_rotl32(a, 5u) + f + e + k + w[i];
+		e = d;
+		d = c;
+		c = rw_ani_rotl32(b, 30u);
+		b = a;
+		a = tmp;
+	}
+	h[0] += a;
+	h[1] += b;
+	h[2] += c;
+	h[3] += d;
+	h[4] += e;
+	volatile uint32_t *vw = w;
+	for (size_t i = 0u; i < 80u; i++) vw[i] = 0u;
+}
+
+/*
+ * Clean-room Apple ADIGenerateOTPCode derivation verified bit-for-bit against macOS 27 (26A434) adid:
+ *   digest = SHA-1(otp16 || mid60)    (76-byte input; platform-agnostic for Mac & iOS ADI)
+ *   code   = be64(digest[0..7]) % 1000000   (unsigned 64-bit modulo -> 0..999999)
+ */
+static inline __attribute__((unused)) bool
+rw_ani_derive_login_code(const uint8_t otp16[16], const uint8_t mid60[60], uint32_t *out_code)
+{
+	if (otp16 == NULL || mid60 == NULL || out_code == NULL) {
+		return false;
+	}
+	uint8_t blk0[64];
+	uint8_t blk1[64];
+	memcpy(blk0, otp16, 16u);
+	memcpy(blk0 + 16u, mid60, 48u);
+	memset(blk1, 0, sizeof(blk1));
+	memcpy(blk1, mid60 + 48u, 12u);
+	blk1[12] = 0x80u;
+	/* Bit length = 76 * 8 = 608 = 0x0260 in big-endian 64-bit trailer at bytes 56..63 */
+	blk1[62] = 0x02u;
+	blk1[63] = 0x60u;
+
+	uint32_t h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+	rw_ani_sha1_compress(h, blk0);
+	rw_ani_sha1_compress(h, blk1);
+
+	uint64_t v = ((uint64_t)h[0] << 32) | (uint64_t)h[1];
+	*out_code = (uint32_t)(v % 1000000ULL);
+
+	volatile uint8_t *v0 = blk0;
+	volatile uint8_t *v1 = blk1;
+	volatile uint32_t *vh = h;
+	for (size_t i = 0u; i < 64u; i++) { v0[i] = 0u; v1[i] = 0u; }
+	for (size_t i = 0u; i < 5u; i++) vh[i] = 0u;
+	return true;
+}
+
+static inline __attribute__((unused)) uint32_t
+rw_ani_login_code_ttl_sec(int64_t unix_sec)
+{
+	int64_t s = (unix_sec >= 0LL) ? unix_sec : 0LL;
+	return (uint32_t)(30LL - (s % 30LL));
 }
 /* END RW_V55_ANISETTE_HTTP_LOGIC */
 
@@ -898,6 +1076,37 @@ rw_fp_enroll_decide_gate(size_t existing_creds, bool force, bool limit_reached, 
 {
 	if (limit_reached && !force) return RW_FP_ENROLL_SKIP_LIMIT;
 	if (existing_creds > 0u && !force) return RW_FP_ENROLL_SKIP_EXISTS;
+	if (in_backoff && !force) return RW_FP_ENROLL_SKIP_BACKOFF;
+	return RW_FP_ENROLL_RUN;
+}
+
+static inline __attribute__((unused)) uint32_t
+rw_fp_enroll_user_id_from_dsid(uint64_t dsid)
+{
+	return (uint32_t)(dsid & 0xffffffffULL);
+}
+
+static inline __attribute__((unused)) bool
+rw_fp_enroll_selector_matches_user(const char *selector, uint32_t user_id)
+{
+	if (selector == NULL || user_id == 0u) return false;
+	char pfx[9];
+	snprintf(pfx, sizeof(pfx), "%08x", user_id);
+	for (size_t i = 0u; i < 8u; i++) {
+		unsigned char a = (unsigned char)selector[i];
+		unsigned char b = (unsigned char)pfx[i];
+		if (a == '\0') return false;
+		if (a >= 'A' && a <= 'F') a = (unsigned char)(a - 'A' + 'a');
+		if (a != b) return false;
+	}
+	return selector[8] == ':' || selector[8] == '_';
+}
+
+static inline __attribute__((unused)) rw_fp_enroll_gate_t
+rw_fp_enroll_decide_gate_for_dsid(bool dsid_has_cred, bool force, bool limit_reached, bool in_backoff)
+{
+	if (limit_reached && !force) return RW_FP_ENROLL_SKIP_LIMIT;
+	if (dsid_has_cred && !force) return RW_FP_ENROLL_SKIP_EXISTS;
 	if (in_backoff && !force) return RW_FP_ENROLL_SKIP_BACKOFF;
 	return RW_FP_ENROLL_RUN;
 }
@@ -1549,6 +1758,7 @@ struct AnisetteState {
 	apple_auth::HardwareId hw{};
 	std::string device_id;
 	std::string local_user_hash;
+	std::string serial_number;
 	std::string store_guid;
 	std::string routing_info = RW_ANI_DEFAULT_RINFO;
 	std::unique_ptr<apple_auth::Profile> profile;
@@ -1580,14 +1790,65 @@ struct AnisetteState {
 		}
 	}
 
+	static rw_ani_platform_t configured_platform(void) {
+		int fd = open(RW_ANI_PLATFORM_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0) {
+			return RW_ANI_PLAT_IPHONE;
+		}
+		rw_ani_platform_t plat = RW_ANI_PLAT_IPHONE;
+		struct stat st;
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
+		    st.st_size >= 0 && st.st_size <= RW_ANI_PLATFORM_MAX_BYTES) {
+			char raw[RW_ANI_PLATFORM_MAX_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, raw, (size_t)RW_ANI_PLATFORM_MAX_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				raw[n] = '\0';
+				plat = rw_ani_parse_platform_flag(raw, (size_t)n);
+			}
+		}
+		close(fd);
+		return plat;
+	}
+
+	static rw_ani_platform_t platform_of_profile(const apple_auth::Profile &p) {
+		return (p.platform() == apple_auth::ProfilePlatform::iphone)
+		    ? RW_ANI_PLAT_IPHONE
+		    : RW_ANI_PLAT_MAC;
+	}
+
+	static std::string generate_synthetic_serial(void) {
+		static const char kAlpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+		uint8_t rnd[10];
+		arc4random_buf(rnd, sizeof(rnd));
+		std::string s;
+		s.reserve(10u);
+		for (size_t i = 0u; i < sizeof(rnd); i++) {
+			s.push_back(kAlpha[rnd[i] & 31u]);
+		}
+		return s;
+	}
+
 	void ensure_identity_locked(void) {
 		if (device_id.empty() || local_user_hash.empty()) {
 			arc4random_buf(hw.data(), hw.size());
-			uint8_t lu_raw[32];
-			arc4random_buf(lu_raw, sizeof(lu_raw));
-			local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
 			device_id = [[[NSUUID UUID] UUIDString] UTF8String];
+			NSData *didBytes = [NSData dataWithBytes:device_id.data() length:device_id.size()];
+			NSString *b64 = [didBytes base64EncodedStringWithOptions:0];
+			if (b64.length > 0) {
+				local_user_hash = b64.UTF8String;
+			} else {
+				uint8_t lu_raw[32];
+				arc4random_buf(lu_raw, sizeof(lu_raw));
+				local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
+			}
 			routing_info = RW_ANI_DEFAULT_RINFO;
+		}
+		if (!rw_ani_serial_is_valid(serial_number.c_str(), serial_number.size())) {
+			serial_number = generate_synthetic_serial();
 		}
 		if (store_guid.empty()) {
 			uint8_t g_raw[6];
@@ -1597,13 +1858,16 @@ struct AnisetteState {
 	}
 
 	bool save_meta_locked(void) const {
-		NSDictionary *d = @{
+		NSMutableDictionary *d = [@{
 			@"hw_hex": rw_safe_nsstr(bytes_to_hex(hw.data(), hw.size(), false).c_str(), @""),
 			@"device_id": rw_safe_nsstr(device_id.c_str(), @""),
 			@"local_user_hash": rw_safe_nsstr(local_user_hash.c_str(), @""),
 			@"store_guid": rw_safe_nsstr(store_guid.c_str(), @""),
 			@"rinfo": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
-		};
+		} mutableCopy];
+		if (rw_ani_serial_is_valid(serial_number.c_str(), serial_number.size())) {
+			d[@"serial_number"] = rw_safe_nsstr(serial_number.c_str(), @"");
+		}
 		NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 		if (!json.length) return false;
 		return atomic_write_file(meta_path(), json.bytes, json.length, 0600);
@@ -1620,6 +1884,7 @@ struct AnisetteState {
 		NSString *hwHex = d[@"hw_hex"];
 		NSString *devId = d[@"device_id"];
 		NSString *lu = d[@"local_user_hash"];
+		NSString *sn = d[@"serial_number"];
 		NSString *sg = d[@"store_guid"];
 		NSString *ri = d[@"rinfo"];
 		if (![hwHex isKindOfClass:[NSString class]] || ![devId isKindOfClass:[NSString class]] ||
@@ -1631,6 +1896,10 @@ struct AnisetteState {
 		hw = parsed_hw;
 		device_id = devId.UTF8String;
 		local_user_hash = lu.UTF8String;
+		if ([sn isKindOfClass:[NSString class]] && sn.UTF8String != NULL &&
+		    rw_ani_serial_is_valid(sn.UTF8String, strlen(sn.UTF8String))) {
+			serial_number = sn.UTF8String;
+		}
 		if ([sg isKindOfClass:[NSString class]] && sg.length > 0) {
 			store_guid = sg.UTF8String;
 		}
@@ -1643,9 +1912,10 @@ struct AnisetteState {
 			try {
 				auto p = apple_auth::Profile::import_file(
 				    apple_auth::ByteView(pb.data(), pb.size()), hw, RW_ANI_PROFILE_NAME);
+				rw_ani_platform_t loaded_plat = platform_of_profile(p);
 				profile = std::make_unique<apple_auth::Profile>(std::move(p));
-				fprintf(stderr, "[redwood_anisetted] loaded persisted ADI profile (%zu B, rinfo=%s)\n",
-				    pb.size(), routing_info.c_str());
+				fprintf(stderr, "[redwood_anisetted] loaded persisted ADI profile (%zu B, plat=%s, rinfo=%s)\n",
+				    pb.size(), rw_ani_platform_name(loaded_plat), routing_info.c_str());
 			} catch (const std::exception &e) {
 				fprintf(stderr, "[redwood_anisetted] persisted profile invalid (%s), will re-provision on demand\n", e.what());
 				profile.reset();
@@ -1668,11 +1938,18 @@ struct AnisetteState {
 
 	int64_t last_provision_ok_ms = 0LL;
 
-	bool provision_locked(bool force_reset) {
+	bool provision_locked(bool force_reset, int plat_override = 0) {
 		int64_t now_ms = rw_ani_monotonic_ms();
-		if (force_reset && profile && last_provision_ok_ms > 0LL && (now_ms - last_provision_ok_ms) < 60000LL) {
-			fprintf(stderr, "[redwood_anisetted] reprovision rate-limited (age=%lld ms), keeping cached profile\n",
-			    (long long)(now_ms - last_provision_ok_ms));
+		bool explicit_plat_switch = (plat_override == RW_ANI_PLAT_MAC || plat_override == RW_ANI_PLAT_IPHONE);
+		rw_ani_platform_t target_plat = explicit_plat_switch
+		    ? (rw_ani_platform_t)plat_override
+		    : configured_platform();
+		if (force_reset && profile && !explicit_plat_switch &&
+		    platform_of_profile(*profile) == target_plat &&
+		    last_provision_ok_ms > 0LL && now_ms >= last_provision_ok_ms &&
+		    (now_ms - last_provision_ok_ms) < 60000LL) {
+			fprintf(stderr, "[redwood_anisetted] reprovision rate-limited (age=%lld ms, plat=%s), keeping cached profile\n",
+			    (long long)(now_ms - last_provision_ok_ms), rw_ani_platform_name(target_plat));
 			return true;
 		}
 		if (!force_reset && profile) return true;
@@ -1688,17 +1965,36 @@ struct AnisetteState {
 		(void)chmod(state_dir.c_str(), 0700);
 		ensure_identity_locked();
 
+		if (force_reset && target_plat == RW_ANI_PLAT_IPHONE && local_user_hash.size() == 64u && !device_id.empty()) {
+			NSData *didBytes = [NSData dataWithBytes:device_id.data() length:device_id.size()];
+			NSString *b64 = [didBytes base64EncodedStringWithOptions:0];
+			if (b64.length > 0) {
+				local_user_hash = b64.UTF8String;
+			}
+		}
+		const char *ci_str = rw_ani_client_info_for_platform(target_plat);
+		apple_auth::ProfilePlatform aa_plat = (target_plat == RW_ANI_PLAT_IPHONE)
+		    ? apple_auth::ProfilePlatform::iphone
+		    : apple_auth::ProfilePlatform::mac;
+
 		NSMutableDictionary *hdrs = [@{
-			@"User-Agent": @RW_ANI_PROV_USER_AGENT,
+			@"User-Agent": (target_plat == RW_ANI_PLAT_IPHONE) ? @"akd/1.0" : @RW_ANI_PROV_USER_AGENT,
 			@"Content-Type": @"application/x-www-form-urlencoded",
 			@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
 			@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
-			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
-			@"X-Apple-Client-App-Name": @RW_ANI_PROV_APP_NAME,
+			@"X-MMe-Client-Info": rw_safe_nsstr(ci_str, @RW_ANI_PROV_CLIENT_INFO_MAC),
+			@"X-Apple-Client-App-Name": (target_plat == RW_ANI_PLAT_IPHONE) ? @"akd" : @RW_ANI_PROV_APP_NAME,
 			@"X-Apple-I-Client-Time": rw_safe_nsstr(iso_utc_now().c_str(), @""),
 			@"X-Apple-I-TimeZone": @"UTC",
-			@"X-Apple-Locale": @"en_US",
 		} mutableCopy];
+		if (target_plat == RW_ANI_PLAT_IPHONE) {
+			hdrs[@"X-Apple-I-Locale"] = @"en_US";
+		} else {
+			hdrs[@"X-Apple-Locale"] = @"en_US";
+		}
+		if (rw_ani_serial_is_valid(serial_number.c_str(), serial_number.size())) {
+			hdrs[@"X-Apple-I-SRL-NO"] = rw_safe_nsstr(serial_number.c_str(), @"");
+		}
 
 		long st = 0;
 		NSData *bagData = https_apple_ipv4(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup", hdrs, nil, &st);
@@ -1741,7 +2037,7 @@ struct AnisetteState {
 		try {
 			apple_auth::ProvisioningSession ps(
 			    apple_auth::ByteView((const uint8_t *)spim.bytes, spim.length),
-			    hw, (uint32_t)time(NULL), apple_auth::ProfilePlatform::mac);
+			    hw, (uint32_t)time(NULL), aa_plat);
 			std::string cpimB64 = apple_auth::base64(ps.request());
 
 			hdrs[@"X-Apple-I-Client-Time"] = rw_safe_nsstr(iso_utc_now().c_str(), @"");
@@ -1784,8 +2080,8 @@ struct AnisetteState {
 			profile = std::make_unique<apple_auth::Profile>(std::move(p));
 			last_provision_ok_ms = rw_ani_monotonic_ms();
 			rw_ani_backoff_on_success(&gsa_backoff);
-			fprintf(stderr, "[redwood_anisetted] provisioned OK (blob=%zu B, rinfo=%s)\n",
-			    blob.size(), routing_info.c_str());
+			fprintf(stderr, "[redwood_anisetted] provisioned OK (plat=%s, blob=%zu B, rinfo=%s)\n",
+			    rw_ani_platform_name(target_plat), blob.size(), routing_info.c_str());
 			return true;
 		} catch (const std::exception &e) {
 			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
@@ -1794,16 +2090,18 @@ struct AnisetteState {
 		}
 	}
 
-	std::string build_headers_json(bool force_reprovision) {
+	std::string build_headers_json(bool force_reprovision, int plat_override = 0) {
 		pthread_mutex_lock(&mu);
-		bool ok = provision_locked(force_reprovision);
+		bool ok = provision_locked(force_reprovision, plat_override);
 		std::string out;
 		if (ok && profile) {
 			try {
+				rw_ani_platform_t active_plat = platform_of_profile(*profile);
+				const char *ci_str = rw_ani_client_info_for_platform(active_plat);
 				std::string mid = profile->machine_id_header();
 				std::string otp = profile->otp_header(apple_auth::time_counter(time(NULL)));
 				std::string now = iso_utc_now();
-				NSDictionary *d = @{
+				NSMutableDictionary *d = [@{
 					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
 					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
 					@"X-Apple-I-MD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
@@ -1811,15 +2109,56 @@ struct AnisetteState {
 					@"X-Apple-I-Client-Time": rw_safe_nsstr(now.c_str(), @""),
 					@"X-Apple-I-TimeZone": @"UTC",
 					@"X-Apple-Locale": @"en_US",
-					@"X-Redwood-GSA-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+					@"X-Redwood-GSA-Client-Info": rw_safe_nsstr(ci_str, @RW_ANI_PROV_CLIENT_INFO_MAC),
 					@"X-Redwood-GSA-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
-				};
+					@"X-Redwood-ADI-Platform": rw_safe_nsstr(rw_ani_platform_name(active_plat), @"mac"),
+				} mutableCopy];
+				if (active_plat == RW_ANI_PLAT_IPHONE) {
+					d[@"X-Apple-I-Locale"] = @"en_US";
+				}
+				if (rw_ani_serial_is_valid(serial_number.c_str(), serial_number.size())) {
+					d[@"X-Apple-I-SRL-NO"] = rw_safe_nsstr(serial_number.c_str(), @"");
+				}
 				NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 				if (json.length) {
 					out.assign((const char *)json.bytes, json.length);
 				}
 			} catch (const std::exception &e) {
 				fprintf(stderr, "[redwood_anisetted] otp error: %s\n", e.what());
+			}
+		}
+		pthread_mutex_unlock(&mu);
+		return out;
+	}
+
+	std::string build_login_code_json(void) {
+		pthread_mutex_lock(&mu);
+		bool ok = provision_locked(false);
+		std::string out;
+		if (ok && profile) {
+			try {
+				int64_t now = (int64_t)time(NULL);
+				if (now < 0LL) now = 0LL;
+				uint32_t ctr = apple_auth::time_counter(now);
+				uint32_t ttl = rw_ani_login_code_ttl_sec(now);
+				apple_auth::Block otp16 = profile->otp(ctr);
+				apple_auth::MachineId mid60 = profile->machine_id();
+				uint32_t code = 0u;
+				bool derived = rw_ani_derive_login_code(otp16.data(), mid60.data(), &code);
+				volatile uint8_t *votp = otp16.data();
+				for (size_t i = 0u; i < otp16.size(); i++) votp[i] = 0u;
+				if (derived) {
+					const char *aplat = rw_ani_platform_name(platform_of_profile(*profile));
+					char buf[160];
+					int n = snprintf(buf, sizeof(buf),
+					    "{\"code\":%u,\"counter\":%u,\"ttl\":%u,\"adi_platform\":\"%s\"}",
+					    code, ctr, ttl, aplat);
+					if (n > 0 && (size_t)n < sizeof(buf)) {
+						out.assign(buf, (size_t)n);
+					}
+				}
+			} catch (const std::exception &e) {
+				fprintf(stderr, "[redwood_anisetted] login_code error: %s\n", e.what());
 			}
 		}
 		pthread_mutex_unlock(&mu);
@@ -2276,15 +2615,16 @@ struct AnisetteState {
 		bool prov = (profile != nullptr);
 		bool sprov = (store_profile != nullptr);
 		size_t md_cnt = md_profiles.size();
+		const char *aplat = prov ? rw_ani_platform_name(platform_of_profile(*profile)) : "none";
 		std::string ri = rw_json_escape(routing_info);
 		pthread_mutex_unlock(&mu);
 		std::string ver = rw_json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
 		std::string out;
-		out.reserve(256u + ri.size() + ver.size());
-		char head[160];
+		out.reserve(288u + ri.size() + ver.size());
+		char head[192];
 		snprintf(head, sizeof(head),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"rinfo\":\"",
-		    prov ? "true" : "false", sprov ? "true" : "false", md_cnt);
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"adi_platform\":\"%s\",\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"login_code\":true,\"rinfo\":\"",
+		    prov ? "true" : "false", aplat, sprov ? "true" : "false", md_cnt);
 		out += head;
 		out += ri;
 		out += "\",\"version\":\"";
@@ -2935,16 +3275,47 @@ static FairPlayAutoDecrypt g_fpdec;
 struct FairPlayAutoEnroll {
 	pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 	std::vector<uint64_t> limit_reached_dsids;
+	std::unordered_map<uint64_t, uint32_t> enrolled_dsids;
 	uint64_t last_dsid = 0ULL;
 	uint32_t last_user_id = 0u;
 	size_t last_keys_written = 0u;
 	int64_t last_attempt_ts = 0LL;
+	uint64_t backoff_dsid = 0ULL;
 	int64_t backoff_until_ms = 0LL;
 	std::string last_status = "idle";
 	std::string last_error;
 
 	std::string state_path(void) const {
 		return g_state.state_dir + "/fp_enroll_state.json";
+	}
+
+	bool dsid_has_existing_cred_locked(uint64_t dsid, const std::vector<std::string> &existing_sels) const {
+		if (dsid == 0ULL || existing_sels.empty()) return false;
+		uint32_t low_uid = rw_fp_enroll_user_id_from_dsid(dsid);
+		uint32_t mapped_uid = 0u;
+		auto it = enrolled_dsids.find(dsid);
+		if (it != enrolled_dsids.end()) {
+			mapped_uid = it->second;
+		} else if (last_dsid == dsid && last_user_id != 0u) {
+			mapped_uid = last_user_id;
+		}
+		for (const auto &sel : existing_sels) {
+			if (mapped_uid != 0u && rw_fp_enroll_selector_matches_user(sel.c_str(), mapped_uid)) {
+				return true;
+			}
+			if (low_uid != 0u && rw_fp_enroll_selector_matches_user(sel.c_str(), low_uid)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void record_enrolled_dsid_locked(uint64_t dsid, uint32_t uid) {
+		if (dsid == 0ULL || uid == 0u) return;
+		if (enrolled_dsids.size() >= 32u && enrolled_dsids.find(dsid) == enrolled_dsids.end()) {
+			enrolled_dsids.erase(enrolled_dsids.begin());
+		}
+		enrolled_dsids[dsid] = uid;
 	}
 
 	bool is_limit_reached_locked(uint64_t dsid) const {
@@ -3001,6 +3372,27 @@ struct FairPlayAutoEnroll {
 				if ([d[@"last_error"] isKindOfClass:[NSString class]]) {
 					last_error = [(NSString *)d[@"last_error"] UTF8String];
 				}
+				id eds = d[@"enrolled_dsids"];
+				if ([eds isKindOfClass:[NSDictionary class]]) {
+					enrolled_dsids.clear();
+					NSDictionary *ed = (NSDictionary *)eds;
+					for (id k in ed) {
+						if (![k isKindOfClass:[NSString class]]) continue;
+						uint64_t dv = 0ULL;
+						NSString *ks = (NSString *)k;
+						if (!rw_ani_parse_positive_dsid(ks.UTF8String, strlen(ks.UTF8String), &dv)) continue;
+						id uv = ed[k];
+						uint32_t uid = 0u;
+						if ([uv isKindOfClass:[NSNumber class]]) {
+							uid = [(NSNumber *)uv unsignedIntValue];
+						} else if ([uv isKindOfClass:[NSString class]]) {
+							uid = (uint32_t)strtoul([(NSString *)uv UTF8String], NULL, 16);
+						}
+						if (dv > 0ULL && uid != 0u) {
+							record_enrolled_dsid_locked(dv, uid);
+						}
+					}
+				}
 			}
 		}
 		pthread_mutex_unlock(&mu);
@@ -3011,8 +3403,14 @@ struct FairPlayAutoEnroll {
 		for (uint64_t d : limit_reached_dsids) {
 			[lds addObject:[NSString stringWithFormat:@"%llu", (unsigned long long)d]];
 		}
+		NSMutableDictionary *eds = [NSMutableDictionary dictionaryWithCapacity:enrolled_dsids.size()];
+		for (const auto &kv : enrolled_dsids) {
+			NSString *dk = [NSString stringWithFormat:@"%llu", (unsigned long long)kv.first];
+			eds[dk] = [NSString stringWithFormat:@"%08x", kv.second];
+		}
 		NSDictionary *obj = @{
 			@"limit_reached_dsids": lds,
+			@"enrolled_dsids": eds,
 			@"last_dsid": @(last_dsid),
 			@"last_user_id": @(last_user_id),
 			@"last_keys_written": @((unsigned long long)last_keys_written),
@@ -3121,10 +3519,11 @@ struct FairPlayAutoEnroll {
 		pthread_mutex_lock(&mu);
 		std::vector<std::string> existing_sels;
 		size_t existing_cnt = g_fpdec.list_credentials(existing_sels);
+		bool dsid_has_cred = dsid_has_existing_cred_locked(dsid, existing_sels);
 		bool lim = is_limit_reached_locked(dsid);
 		int64_t now_ms = rw_ani_monotonic_ms();
-		bool in_bo = (now_ms < backoff_until_ms);
-		rw_fp_enroll_gate_t gate = rw_fp_enroll_decide_gate(existing_cnt, force, lim, in_bo);
+		bool in_bo = (backoff_dsid == dsid && now_ms < backoff_until_ms);
+		rw_fp_enroll_gate_t gate = rw_fp_enroll_decide_gate_for_dsid(dsid_has_cred, force, lim, in_bo);
 		if (gate == RW_FP_ENROLL_SKIP_LIMIT) {
 			pthread_mutex_unlock(&mu);
 			out_json = "{\"status\":\"limit_reached\",\"error\":\"max_5_computers\"}";
@@ -3197,6 +3596,7 @@ struct FairPlayAutoEnroll {
 		if (guid_upper.size() != 12u || !hex_to_bytes(guid_upper.c_str(), hw6, 6u)) {
 			last_status = "error";
 			last_error = "invalid_store_guid";
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3231,6 +3631,7 @@ struct FairPlayAutoEnroll {
 			rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
 			last_status = "error";
 			last_error = kberr.empty() ? "kbsync_derive_failed" : kberr;
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3259,6 +3660,7 @@ struct FairPlayAutoEnroll {
 			rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
 			last_status = "error";
 			last_error = "plist_encode_failed";
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3306,6 +3708,7 @@ struct FairPlayAutoEnroll {
 			rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
 			last_status = "network_error";
 			last_error = "apple_connect_failed";
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3358,6 +3761,7 @@ struct FairPlayAutoEnroll {
 			rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
 			last_status = "session_expired";
 			last_error = ft_str.empty() ? ("http_" + std::to_string(http_st)) : ("failureType_" + ft_str);
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3377,6 +3781,7 @@ struct FairPlayAutoEnroll {
 			    http_st, ft_str.empty() ? "none" : ft_str.c_str(), (unsigned long)kbData.length);
 			last_status = "rejected";
 			last_error = ebuf;
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3402,6 +3807,7 @@ struct FairPlayAutoEnroll {
 			eres.clear();
 			last_status = "unwrap_failed";
 			last_error = uerr.empty() ? "keybag_unwrap_failed" : uerr;
+			backoff_dsid = dsid;
 			backoff_until_ms = rw_ani_monotonic_ms() + 60000LL;
 			save_state_locked();
 			pthread_mutex_unlock(&mu);
@@ -3437,6 +3843,10 @@ struct FairPlayAutoEnroll {
 		last_keys_written = written;
 		last_status = (written > 0u) ? "enrolled" : "write_failed";
 		last_error = (written > 0u) ? "" : "cred_write_failed";
+		if (written > 0u) {
+			record_enrolled_dsid_locked(dsid, uid_done);
+		}
+		backoff_dsid = 0ULL;
 		backoff_until_ms = 0LL;
 		save_state_locked();
 		pthread_mutex_unlock(&mu);
@@ -3663,11 +4073,33 @@ path_is_endpoint(const char *path, const char *ep)
 	return strncmp(path, ep, n) == 0 && (path[n] == '\0' || path[n] == '?');
 }
 
+static volatile int32_t g_async_workers = 0;
+#define RW_ANI_MAX_ASYNC_WORKERS 8
+
+static bool
+rw_try_acquire_async_worker(void)
+{
+	int32_t cur = __atomic_load_n(&g_async_workers, __ATOMIC_ACQUIRE);
+	while (cur < RW_ANI_MAX_ASYNC_WORKERS) {
+		if (__atomic_compare_exchange_n(&g_async_workers, &cur, cur + 1,
+		        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+rw_release_async_worker(void)
+{
+	__atomic_sub_fetch(&g_async_workers, 1, __ATOMIC_ACQ_REL);
+}
+
 static void
 handle_client(int cfd)
 {
 	@autoreleasepool {
-		struct timeval tv = { 3, 0 };
+		struct timeval tv = { 2, 0 };
 		(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -3687,6 +4119,21 @@ handle_client(int cfd)
 
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/login_code")) {
+			if (strcmp(method, "GET") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::string body = g_state.build_login_code_json();
+			if (!body.empty()) {
+				send_http_json(cfd, 200, "OK", body);
+			} else {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"login_code_unavailable\"}");
+			}
 			close(cfd);
 			return;
 		}
@@ -3716,6 +4163,11 @@ handle_client(int cfd)
 				close(cfd);
 				return;
 			}
+			if (!rw_try_acquire_async_worker()) {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+				close(cfd);
+				return;
+			}
 			struct FpEnrollJob {
 				int fd;
 				std::vector<uint8_t> body;
@@ -3737,25 +4189,16 @@ handle_client(int cfd)
 						close(j->fd);
 						delete j;
 					}
+					rw_release_async_worker();
 					return NULL;
 				}, job) == 0) {
 					pthread_detach(th);
 					return;
 				}
-				/* Fallback synchronous execution if thread creation failed */
-				struct timeval etv = { 30, 0 };
-				(void)setsockopt(job->fd, SOL_SOCKET, SO_SNDTIMEO, &etv, sizeof(etv));
-				std::string resp;
-				int st = g_fpenroll.enroll_sync(job->body, resp);
-				if (!job->body.empty()) {
-					rw_fp_enroll::secure_zero(job->body.data(), job->body.size());
-				}
-				send_http_json(job->fd, st, http_reason(st), resp);
-				close(job->fd);
 				delete job;
-				return;
 			}
-			send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"oom\"}");
+			rw_release_async_worker();
+			send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
 			close(cfd);
 			return;
 		}
@@ -3765,7 +4208,36 @@ handle_client(int cfd)
 				close(cfd);
 				return;
 			}
-			send_http_json(cfd, 200, "OK", g_fpdec.run_scan_sync("http"));
+			if (!rw_try_acquire_async_worker()) {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+				close(cfd);
+				return;
+			}
+			struct FpScanJob {
+				int fd;
+			};
+			FpScanJob *job = new (std::nothrow) FpScanJob{ cfd };
+			if (job != NULL) {
+				pthread_t th;
+				if (pthread_create(&th, NULL, [](void *arg) -> void * {
+					@autoreleasepool {
+						FpScanJob *j = (FpScanJob *)arg;
+						struct timeval stv = { 15, 0 };
+						(void)setsockopt(j->fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+						send_http_json(j->fd, 200, "OK", g_fpdec.run_scan_sync("http"));
+						close(j->fd);
+						delete j;
+					}
+					rw_release_async_worker();
+					return NULL;
+				}, job) == 0) {
+					pthread_detach(th);
+					return;
+				}
+				delete job;
+			}
+			rw_release_async_worker();
+			send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
 			close(cfd);
 			return;
 		}
@@ -3782,9 +4254,37 @@ handle_client(int cfd)
 				close(cfd);
 				return;
 			}
-			struct timeval stv = { 10, 0 };
-			(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
-			send_http_json(cfd, 200, "OK", g_fpdec.run_bundle_sync("installd_http", std::string(norm)));
+			if (!rw_try_acquire_async_worker()) {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+				close(cfd);
+				return;
+			}
+			struct FpDecryptJob {
+				int fd;
+				std::string bundle;
+			};
+			FpDecryptJob *job = new (std::nothrow) FpDecryptJob{ cfd, std::string(norm) };
+			if (job != NULL) {
+				pthread_t th;
+				if (pthread_create(&th, NULL, [](void *arg) -> void * {
+					@autoreleasepool {
+						FpDecryptJob *j = (FpDecryptJob *)arg;
+						struct timeval stv = { 15, 0 };
+						(void)setsockopt(j->fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+						send_http_json(j->fd, 200, "OK", g_fpdec.run_bundle_sync("installd_http", j->bundle));
+						close(j->fd);
+						delete j;
+					}
+					rw_release_async_worker();
+					return NULL;
+				}, job) == 0) {
+					pthread_detach(th);
+					return;
+				}
+				delete job;
+			}
+			rw_release_async_worker();
+			send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
 			close(cfd);
 			return;
 		}
@@ -3929,7 +4429,15 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
-		bool reprov = (strcmp(path, "/reprovision") == 0 || strstr(path, "reprovision=1") != NULL);
+		bool reprov = (path_is_endpoint(path, "/reprovision") || strstr(path, "reprovision=1") != NULL);
+		int plat_override = 0;
+		if (reprov) {
+			if (strstr(path, "platform=mac") != NULL) {
+				plat_override = RW_ANI_PLAT_MAC;
+			} else if (strstr(path, "platform=iphone") != NULL || strstr(path, "platform=ios") != NULL) {
+				plat_override = RW_ANI_PLAT_IPHONE;
+			}
+		}
 		if (path_is_endpoint(path, "/store")) {
 			std::string body = g_state.build_store_headers_json(reprov);
 			if (!body.empty()) {
@@ -3941,7 +4449,47 @@ handle_client(int cfd)
 			return;
 		}
 		if (strcmp(path, "/") == 0 || strcmp(path, "/v1/headers") == 0 || reprov) {
-			std::string body = g_state.build_headers_json(reprov);
+			if (reprov) {
+				if (!rw_try_acquire_async_worker()) {
+					send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+					close(cfd);
+					return;
+				}
+				struct ReprovJob {
+					int fd;
+					int plat_override;
+				};
+				ReprovJob *job = new (std::nothrow) ReprovJob{ cfd, plat_override };
+				if (job != NULL) {
+					pthread_t th;
+					if (pthread_create(&th, NULL, [](void *arg) -> void * {
+						@autoreleasepool {
+							ReprovJob *j = (ReprovJob *)arg;
+							struct timeval rtv = { 20, 0 };
+							(void)setsockopt(j->fd, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
+							std::string body = g_state.build_headers_json(true, j->plat_override);
+							if (!body.empty()) {
+								send_http_json(j->fd, 200, "OK", body);
+							} else {
+								send_http_json(j->fd, 503, "Service Unavailable", "{\"error\":\"provision_failed\"}");
+							}
+							close(j->fd);
+							delete j;
+						}
+						rw_release_async_worker();
+						return NULL;
+					}, job) == 0) {
+						pthread_detach(th);
+						return;
+					}
+					delete job;
+				}
+				rw_release_async_worker();
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
+				close(cfd);
+				return;
+			}
+			std::string body = g_state.build_headers_json(false, plat_override);
 			if (!body.empty()) {
 				send_http_json(cfd, 200, "OK", body);
 			} else {
@@ -3970,13 +4518,21 @@ main(int argc, char **argv)
 	(void)sigaction(SIGINT, &sa_term, NULL);
 
 	uint16_t port = RW_ANI_DEFAULT_PORT;
+	bool custom_args = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
 			unsigned long p = strtoul(argv[++i], NULL, 10);
 			if (p > 0 && p <= 65535) port = (uint16_t)p;
+			custom_args = true;
 		} else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
 			g_state.state_dir = argv[++i];
+			custom_args = true;
 		}
+	}
+
+	/* Preserve default-OFF opt-in even with RunAtLoad=true: exit cleanly when anisette_url.txt is absent. */
+	if (!custom_args && access("/private/var/hakios_sapd/anisette_url.txt", F_OK) != 0) {
+		return 0;
 	}
 
 	@autoreleasepool {
@@ -4005,7 +4561,7 @@ main(int argc, char **argv)
 		close(lfd);
 		return 2;
 	}
-	if (listen(lfd, 16) != 0) {
+	if (listen(lfd, 64) != 0) {
 		perror("listen");
 		close(lfd);
 		return 3;
@@ -4015,11 +4571,6 @@ main(int argc, char **argv)
 
 	g_fpdec.start();
 
-	static volatile int active_workers = 0;
-	struct ani_conn_arg {
-		int fd;
-		volatile int *active;
-	};
 	while (!g_stop) {
 		struct pollfd pfd;
 		pfd.fd = lfd;
@@ -4040,31 +4591,15 @@ main(int argc, char **argv)
 			continue;
 		}
 		rw_set_socket_flags(cfd);
-		if (__atomic_fetch_add(&active_workers, 1, __ATOMIC_ACQ_REL) < 8) {
-			auto *carg = new (std::nothrow) ani_conn_arg{ cfd, &active_workers };
-			pthread_t wtid;
-			if (carg != nullptr && pthread_create(&wtid, NULL, [](void *arg) -> void * {
-				auto *ca = static_cast<ani_conn_arg *>(arg);
-				int fd = ca->fd;
-				volatile int *cnt = ca->active;
-				delete ca;
-				@autoreleasepool {
-					handle_client(fd);
-				}
-				__atomic_fetch_sub(cnt, 1, __ATOMIC_RELEASE);
-				return NULL;
-			}, carg) == 0) {
-				pthread_detach(wtid);
-				continue;
-			}
-			delete carg;
-		}
-		__atomic_fetch_sub(&active_workers, 1, __ATOMIC_RELEASE);
 		handle_client(cfd);
 	}
 
 	g_fpdec.stop();
 	close(lfd);
+	for (int drain = 0; drain < 125 && __atomic_load_n(&g_async_workers, __ATOMIC_ACQUIRE) > 0; drain++) {
+		struct timespec nap = { 0, 20000000L };
+		(void)nanosleep(&nap, NULL);
+	}
 	fprintf(stderr, "[redwood_anisetted] clean shutdown\n");
 	return 0;
 }

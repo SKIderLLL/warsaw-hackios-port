@@ -5,7 +5,7 @@
 #
 # Builds:
 #   - $OUT_DIR/arm64e/libmbedcrypto_arm64e.a    (MbedTLS v3.6.2 / 107ea89)
-#   - $OUT_DIR/arm64e/libapple_auth_adi_arm64e.a (apple-auth v0.1.3 / 98c862f, MIT)
+#   - $OUT_DIR/arm64e/libapple_auth_adi_arm64e.a (apple-auth v0.1.6 / e8d4002, MIT)
 #   - $OUT_DIR/arm64/lib/libunicorn_arm64.a     (Unicorn 2.1.1, strict W^X, GPL-2.0+)
 #   - $OUT_DIR/arm64/lib/libipa_nac_ios.a       (WindySha/iOSStore NAC subset, MIT)
 #
@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-APPLE_AUTH_SHA="98c862f"
+APPLE_AUTH_SHA="e8d4002c6eb51944d5aa05b0f45d035205939e0b"
 MBEDTLS_SHA="107ea89"
 UNICORN_SHA="d568885d64c89db5b9a722f0c1bef05aa92f84ca"   # v2.1.1
 IOSSTORE_SHA="9883225cbacb7af257477d009eaa2ef1dda2abba"
@@ -117,7 +117,7 @@ ln -sfn "$AA_SRC" "$OUT_DIR/apple-auth"
 if [ ! -s "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a" ] || [ "${FORCE_REBUILD:-0}" = "1" ]; then
   rm -rf "$AA_BUILD" "$OUT_DIR/arm64e/aa_obj"
   mkdir -p "$OUT_DIR/arm64e/aa_obj"
-  # Exact static core + store source list from apple-auth v0.1.3 CMakeLists.txt
+  # Exact static core + store source list from apple-auth v0.1.6 CMakeLists.txt
   # (avoids pulling client/appstore/archive/testflight targets that need curl/nlohmann_json).
   AA_SRCS=(
     src/adi/core.cpp
@@ -127,6 +127,7 @@ if [ ! -s "$OUT_DIR/arm64e/libapple_auth_adi_arm64e.a" ] || [ "${FORCE_REBUILD:-
     src/adi/otp.cpp
     src/adi/mac.cpp
     src/adi/android.cpp
+    src/adi/ios.cpp
     src/adi/parameters.cpp
     src/adi/provisioning.cpp
     src/adi/provisioning/mixer.cpp
@@ -226,13 +227,59 @@ PYWX
 
 if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || ! nm "$OUT_DIR/arm64/lib/libunicorn_arm64.a" 2>/dev/null | grep -F "ipatool_jit_write_protect" >/dev/null || [ "${FORCE_REBUILD:-0}" = "1" ]; then
   rm -rf "$UC_BUILD"
+  UC_CC="$CC"
+  UC_CXX="$CXX"
+  UC_WRAP_DIR=""
+  if [ "$(uname -m)" = "x86_64" ]; then
+    # On Intel x86_64 macOS hosts, Unicorn 2.1.1's CMakeLists.txt invokes qemu/configure
+    # without --cpu=aarch64 or the iOS target triple/sysroot, causing configure to pick
+    # host x86_64 flags (-m64 -mcx16 -arch x86_64) and miss CONFIG_INT128.
+    python3 - "$UC_SRC/CMakeLists.txt" <<'PYUCCMAKE'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+marker = "# RW_IOS_CROSS_ARM64"
+if marker not in txt:
+    t1 = "    elseif(ANDROID_ABI)"
+    r1 = (
+        f"    elseif(CMAKE_SYSTEM_NAME STREQUAL \"iOS\") {marker}\n"
+        "        set(UNICORN_TARGET_ARCH \"aarch64\")\n"
+        "        set(UNICORN_CFLAGS \"\")\n"
+        + t1
+    )
+    assert txt.count(t1) == 1, f"expected 1 ANDROID_ABI branch, got {txt.count(t1)}"
+    txt = txt.replace(t1, r1, 1)
+
+    t2 = "        --cc=${CMAKE_C_COMPILER}\n"
+    r2 = "        --cc=${CMAKE_C_COMPILER}\n        --cpu=aarch64\n"
+    assert txt.count(t2) == 1, f"expected 1 qemu/configure --cc line, got {txt.count(t2)}"
+    txt = txt.replace(t2, r2, 1)
+
+    p.write_text(txt, encoding="utf-8")
+    print("  [ok]   patched Unicorn 2.1.1 CMakeLists.txt for x86_64->iOS arm64 cross-compile")
+else:
+    print("  [skip] Unicorn 2.1.1 CMakeLists.txt x86_64->iOS arm64 already patched")
+PYUCCMAKE
+    UC_WRAP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/uc-ios-cc.XXXXXX")"
+    cat > "$UC_WRAP_DIR/cc" <<EOF
+#!/usr/bin/env bash
+exec "$CC" -target "arm64-apple-ios${IOS_MIN}" -isysroot "$SDK" "\$@"
+EOF
+    cat > "$UC_WRAP_DIR/cxx" <<EOF
+#!/usr/bin/env bash
+exec "$CXX" -target "arm64-apple-ios${IOS_MIN}" -isysroot "$SDK" "\$@"
+EOF
+    chmod +x "$UC_WRAP_DIR/cc" "$UC_WRAP_DIR/cxx"
+    UC_CC="$UC_WRAP_DIR/cc"
+    UC_CXX="$UC_WRAP_DIR/cxx"
+  fi
   cmake -S "$UC_SRC" -B "$UC_BUILD" -G Ninja \
     -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
     -DCMAKE_OSX_SYSROOT="$SDK" \
     -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
-    -DCMAKE_C_COMPILER="$CC" \
-    -DCMAKE_CXX_COMPILER="$CXX" \
+    -DCMAKE_C_COMPILER="$UC_CC" \
+    -DCMAKE_CXX_COMPILER="$UC_CXX" \
     -DCMAKE_AR="$AR" \
     -DCMAKE_RANLIB="$RANLIB" \
     -DCMAKE_C_FLAGS="-target arm64-apple-ios${IOS_MIN} -O2" \
@@ -242,6 +289,9 @@ if [ ! -s "$OUT_DIR/arm64/lib/libunicorn_arm64.a" ] || ! nm "$OUT_DIR/arm64/lib/
     -DUNICORN_BUILD_TESTS=OFF \
     -DUNICORN_INSTALL=OFF
   cmake --build "$UC_BUILD" --target unicorn -j "$JOBS"
+  if [ -n "$UC_WRAP_DIR" ]; then
+    rm -rf "$UC_WRAP_DIR"
+  fi
   UC_ARCHIVES=()
   for a in "$UC_BUILD"/libunicorn-static.a "$UC_BUILD"/libunicorn-common.a "$UC_BUILD"/libaarch64-softmmu.a; do
     if [ -s "$a" ]; then

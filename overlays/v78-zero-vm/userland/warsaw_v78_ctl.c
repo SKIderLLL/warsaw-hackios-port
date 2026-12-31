@@ -147,6 +147,66 @@ probe_http_get_body(const char *url, int *http_code_out, char *body_out, size_t 
 }
 
 static bool
+find_json_bool(const char *body, size_t body_len, const char *key, bool *val_out)
+{
+	if (val_out != NULL) *val_out = false;
+	if (body == NULL || body_len == 0u || key == NULL || key[0] == '\0') return false;
+	size_t klen = strlen(key);
+	if (klen + 3u >= body_len) return false;
+
+	for (size_t i = 0u; i + klen + 2u < body_len; i++) {
+		if (body[i] != '"') continue;
+		if (memcmp(body + i + 1u, key, klen) != 0) continue;
+		if (body[i + 1u + klen] != '"') continue;
+
+		size_t pos = i + 2u + klen;
+		while (pos < body_len && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' || body[pos] == '\n')) pos++;
+		if (pos >= body_len || body[pos] != ':') continue;
+		pos++;
+		while (pos < body_len && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' || body[pos] == '\n')) pos++;
+		if (pos + 4u <= body_len && memcmp(body + pos, "true", 4u) == 0 &&
+		    (pos + 4u == body_len || body[pos + 4u] == ',' || body[pos + 4u] == '}' ||
+		     body[pos + 4u] == ' ' || body[pos + 4u] == '\t' || body[pos + 4u] == '\r' || body[pos + 4u] == '\n')) {
+			if (val_out != NULL) *val_out = true;
+			return true;
+		}
+		if (pos + 5u <= body_len && memcmp(body + pos, "false", 5u) == 0 &&
+		    (pos + 5u == body_len || body[pos + 5u] == ',' || body[pos + 5u] == '}' ||
+		     body[pos + 5u] == ' ' || body[pos + 5u] == '\t' || body[pos + 5u] == '\r' || body[pos + 5u] == '\n')) {
+			if (val_out != NULL) *val_out = false;
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+static bool
+probe_health_http(const char *base_url, int *http_code_out, char *plat_out, size_t plat_cap, bool *login_code_out)
+{
+	char full[384], body[4096];
+	size_t blen = strlen(base_url), rlen = 0u;
+	if (plat_out != NULL && plat_cap > 0u) {
+		snprintf(plat_out, plat_cap, "unknown");
+	}
+	if (login_code_out != NULL) *login_code_out = false;
+	while (blen > 0u && base_url[blen - 1u] == '/') blen--;
+	int n = snprintf(full, sizeof(full), "%.*s/health", (int)blen, base_url);
+	if (n <= 0 || (size_t)n >= sizeof(full)) return false;
+	if (!probe_http_get_body(full, http_code_out, body, sizeof(body), &rlen)) {
+		return false;
+	}
+	bool has_plat = rw_anisette_find_json_value(body, rlen, "adi_platform", plat_out, plat_cap);
+	if (!has_plat && plat_out != NULL && plat_cap > 0u) {
+		snprintf(plat_out, plat_cap, "unknown");
+	}
+	bool lc = false;
+	bool has_lc = find_json_bool(body, rlen, "login_code", &lc);
+	if (login_code_out != NULL) *login_code_out = has_lc && lc;
+	return has_plat || has_lc;
+}
+
+static bool
 probe_anisette_http(const char *url, int *http_code_out, bool *has_mid_out,
     bool *has_otp_out, bool *has_lu_out, uint64_t *rinfo_out)
 {
@@ -241,6 +301,18 @@ cmd_status(void)
 }
 
 static int
+cmd_health(void)
+{
+	int hhttp = 0;
+	char adi_plat[32];
+	bool has_login_code = false;
+	bool hok = probe_health_http("http://127.0.0.1:6969", &hhttp, adi_plat, sizeof(adi_plat), &has_login_code);
+	printf("ANISETTE_HEALTH_%s http=%d adi_platform=%s login_code=%s\n",
+	    hok ? "PASS" : "FAIL", hhttp, adi_plat, has_login_code ? "true" : "false");
+	return hok ? 0 : 1;
+}
+
+static int
 cmd_apns_token(int argc, char **argv)
 {
 	const char *sub = (argc >= 3) ? argv[2] : "status";
@@ -302,6 +374,9 @@ main(int argc, char **argv)
 	const char *cmd = argc >= 2 ? argv[1] : "status";
 	if (strcmp(cmd, "status") == 0) {
 		return cmd_status();
+	}
+	if (strcmp(cmd, "health") == 0) {
+		return cmd_health();
 	}
 	if (strcmp(cmd, "anisette") == 0) {
 		if (argc < 3) {
@@ -395,11 +470,17 @@ main(int argc, char **argv)
 		    aok ? "PASS" : "FAIL", url, ahttp, amid ? 1 : 0, aotp ? 1 : 0, alu ? 1 : 0, (unsigned long long)arinfo);
 		bool all_ok = aok;
 		if (rw_anisette_is_loopback_url(url)) {
+			int hhttp = 0;
+			char adi_plat[32];
+			bool has_login_code = false;
+			bool hok = probe_health_http(url, &hhttp, adi_plat, sizeof(adi_plat), &has_login_code);
+			printf("ANISETTE_HEALTH_%s http=%d adi_platform=%s login_code=%s\n",
+			    hok ? "PASS" : "FAIL", hhttp, adi_plat, has_login_code ? "true" : "false");
 			bool sok = probe_store_amd_http(url, &shttp, &smid, &sotp);
 			printf("ANISETTE_STORE_TEST_%s http=%d amd_m=%d amd=%d\n", sok ? "PASS" : "FAIL", shttp, smid ? 1 : 0, sotp ? 1 : 0);
 			bool kok = probe_kbsync_http(url, &khttp, &has_kb, &kb_bytes);
 			printf("ANISETTE_KBSYNC_TEST_%s http=%d bytes=%llu\n", kok ? "PASS" : "FAIL", khttp, (unsigned long long)kb_bytes);
-			all_ok = all_ok && sok && kok;
+			all_ok = all_ok && hok && sok && kok;
 		}
 		return all_ok ? 0 : 1;
 	}
@@ -438,6 +519,6 @@ main(int argc, char **argv)
 	if (strcmp(cmd, "apns-token") == 0) {
 		return cmd_apns_token(argc, argv);
 	}
-	printf("Usage: warsaw_v78_ctl <status|anisette <local|off|url|reprovision|reprovision-store>|test-anisette [url]|store-compat <on|off|status>|apns-token <status|set <hex>|clear>>\n");
+	printf("Usage: warsaw_v78_ctl <status|health|anisette <local|off|url|reprovision|reprovision-store>|test-anisette [url]|store-compat <on|off|status>|apns-token <status|set <hex>|clear>>\n");
 	return 2;
 }

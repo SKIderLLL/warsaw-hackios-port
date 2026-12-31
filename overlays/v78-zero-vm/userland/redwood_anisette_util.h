@@ -29,11 +29,13 @@
 #define RW_AUTH_NATIVE_MODE_PATH      "/private/var/hakios_sapd/auth_native_mode.txt"
 #define RW_AUTH_NATIVE_MODE_MAX_BYTES 64
 #define RW_AUTH_NATIVE_ITUNES_UA_STR  "iTunes/12.13 (Macintosh; OS X 14.5)"
+#define RW_AUTH_NATIVE_MAC_UA_STR     "MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)"
 
 typedef enum {
 	RW_AUTH_NATIVE_OFF       = 0,
 	RW_AUTH_NATIVE_FAST      = 1,
 	RW_AUTH_NATIVE_ITUNES_UA = 2,
+	RW_AUTH_NATIVE_MAC_FAST  = 3,
 } rw_auth_native_mode_t;
 
 static inline bool
@@ -310,6 +312,7 @@ rw_auth_native_parse_mode(const char *raw, size_t len)
 		tok[n++] = raw[i++];
 	}
 	tok[n] = '\0';
+	if (rw_ascii_streq_ci(tok, "mac-fast")) return RW_AUTH_NATIVE_MAC_FAST;
 	if (rw_ascii_streq_ci(tok, "fast")) return RW_AUTH_NATIVE_FAST;
 	if (rw_ascii_streq_ci(tok, "itunes-ua")) return RW_AUTH_NATIVE_ITUNES_UA;
 	return RW_AUTH_NATIVE_OFF;
@@ -325,11 +328,167 @@ rw_auth_native_should_rewrite(
     const char *path)
 {
 	if (!is_accountsd || !anisette_enabled) return RW_AUTH_NATIVE_OFF;
-	if (mode != RW_AUTH_NATIVE_FAST && mode != RW_AUTH_NATIVE_ITUNES_UA) return RW_AUTH_NATIVE_OFF;
+	if (mode != RW_AUTH_NATIVE_FAST &&
+	    mode != RW_AUTH_NATIVE_ITUNES_UA &&
+	    mode != RW_AUTH_NATIVE_MAC_FAST) {
+		return RW_AUTH_NATIVE_OFF;
+	}
 	if (!rw_ascii_streq_ci(http_method, "POST")) return RW_AUTH_NATIVE_OFF;
 	if (!rw_ascii_streq_ci(host, "auth.itunes.apple.com")) return RW_AUTH_NATIVE_OFF;
 	if (path == NULL || strcmp(path, "/auth/v1/native") != 0) return RW_AUTH_NATIVE_OFF;
 	return mode;
+}
+
+/*
+ * Bounded 1-shot fallback when /auth/v1/native/fast hits Apple's daiquiri sketchy
+ * rate-limit or transient load-shedding (HTTP 429 / 503): retry POST /auth/v1/native once on l7services.
+ */
+static inline bool
+rw_auth_native_should_fallback_on_429(
+    rw_auth_native_mode_t eff_mode,
+    long http_status,
+    bool already_retried)
+{
+	return (eff_mode == RW_AUTH_NATIVE_FAST || eff_mode == RW_AUTH_NATIVE_MAC_FAST) &&
+	    (http_status == 429L) && !already_retried;
+}
+
+static inline bool
+rw_auth_native_should_fallback_on_status(
+    rw_auth_native_mode_t eff_mode,
+    long http_status,
+    bool already_retried,
+    long retry_after_sec)
+{
+	if (already_retried || retry_after_sec > 0L) return false;
+	if (eff_mode == RW_AUTH_NATIVE_MAC_FAST) {
+		return (http_status == 429L || http_status == 503L);
+	}
+	return (eff_mode == RW_AUTH_NATIVE_FAST) && (http_status == 429L);
+}
+
+/*
+ * Anti-storm circuit breaker for accountsd POST /auth/v1/native*:
+ * - Allows up to 3 silent requests per 30s sliding window; 4th+ trips a 30s local cooldown.
+ * - Interactive user credential entries bypass the local silent burst cooldown (while keeping
+ *   an independent bounded 3/30s -> 15s anti-loop cap), so background silent PET bursts never
+ *   block a real password entry.
+ * - Genuine server-imposed Retry-After / 429 cooldowns (clamped 15..180s) ALWAYS block both
+ *   silent and interactive requests to prevent hammering Apple's rate limiter.
+ */
+typedef struct {
+	int64_t cooldown_until_ms;
+	int64_t window_start_ms;
+	uint32_t window_count;
+	int64_t last_ok_ms;
+	int64_t server_cooldown_until_ms;
+	int64_t interactive_cooldown_until_ms;
+	int64_t interactive_window_start_ms;
+	uint32_t interactive_window_count;
+} rw_auth_native_guard_t;
+
+static inline bool
+rw_auth_native_guard_allow_ex(rw_auth_native_guard_t *g, int64_t now_ms, bool is_interactive)
+{
+	if (g == NULL) return true;
+	if (g->server_cooldown_until_ms > now_ms) {
+		return false;
+	}
+	if (is_interactive) {
+		if (g->interactive_cooldown_until_ms > now_ms) {
+			return false;
+		}
+		if (g->interactive_window_start_ms == 0LL || (now_ms - g->interactive_window_start_ms) >= 30000LL) {
+			g->interactive_window_start_ms = now_ms;
+			g->interactive_window_count = 0u;
+		}
+		if (g->interactive_window_count >= 3u) {
+			g->interactive_cooldown_until_ms = now_ms + 15000LL;
+			g->interactive_window_count = 0u;
+			g->interactive_window_start_ms = 0LL;
+			return false;
+		}
+		g->interactive_window_count++;
+		return true;
+	}
+	if (g->cooldown_until_ms > now_ms) {
+		return false;
+	}
+	if (g->window_start_ms == 0LL || (now_ms - g->window_start_ms) >= 30000LL) {
+		g->window_start_ms = now_ms;
+		g->window_count = 0u;
+	}
+	if (g->window_count >= 3u) {
+		g->cooldown_until_ms = now_ms + 30000LL;
+		g->window_count = 0u;
+		g->window_start_ms = 0LL;
+		return false;
+	}
+	g->window_count++;
+	return true;
+}
+
+static inline bool
+rw_auth_native_guard_allow(rw_auth_native_guard_t *g, int64_t now_ms)
+{
+	return rw_auth_native_guard_allow_ex(g, now_ms, false);
+}
+
+static inline int64_t
+rw_auth_native_guard_rem_ms(const rw_auth_native_guard_t *g, int64_t now_ms, bool is_interactive)
+{
+	if (g == NULL) return 0LL;
+	int64_t until = g->server_cooldown_until_ms;
+	int64_t local_until = is_interactive ? g->interactive_cooldown_until_ms : g->cooldown_until_ms;
+	if (local_until > until) {
+		until = local_until;
+	}
+	return (until > now_ms) ? (until - now_ms) : 0LL;
+}
+
+static inline void
+rw_auth_native_guard_record(rw_auth_native_guard_t *g, int64_t now_ms,
+    long http_status, unsigned long body_len, long retry_after_sec, bool auth_ok)
+{
+	if (g == NULL) return;
+	if (auth_ok && http_status == 200L && body_len > 0UL) {
+		g->last_ok_ms = now_ms;
+		return;
+	}
+	int64_t cool_ms = 0LL;
+	if (retry_after_sec > 0L && (http_status == 429L || (http_status == 200L && body_len == 0UL))) {
+		long clamped = retry_after_sec;
+		if (clamped < 15L) clamped = 15L;
+		if (clamped > 180L) clamped = 180L;
+		cool_ms = (int64_t)clamped * 1000LL;
+	} else if (http_status == 429L) {
+		cool_ms = 30000LL;
+	}
+	if (cool_ms > 0LL) {
+		int64_t target = now_ms + cool_ms;
+		if (target > g->server_cooldown_until_ms) {
+			g->server_cooldown_until_ms = target;
+		}
+		if (target > g->cooldown_until_ms) {
+			g->cooldown_until_ms = target;
+		}
+	}
+}
+
+static inline void
+rw_auth_native_cluster_tag(const char *daiquiri_hdr, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) return;
+	const char *tag = "none";
+	if (daiquiri_hdr != NULL && daiquiri_hdr[0] != '\0') {
+		if (strstr(daiquiri_hdr, "sketchy") != NULL) tag = "sketchy";
+		else if (strstr(daiquiri_hdr, "l7services") != NULL) tag = "l7services";
+		else tag = "other";
+	}
+	size_t n = strlen(tag);
+	if (n >= cap) n = cap - 1u;
+	memcpy(out, tag, n);
+	out[n] = '\0';
 }
 
 #ifndef _WIN32
@@ -345,7 +504,9 @@ rw_auth_native_validate_stat(mode_t mode, uid_t uid, off_t size, uid_t expected_
 
 /*
  * Read auth_native_mode.txt with C1 security invariants:
- * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_FAST (caller still gates on anisette_url active).
+ * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_FAST (native iOS UA without dt:1 so Apple
+ *   returns iOS storefront ,29 and refreshes mz_at0-<pod> cookies for native iOS MZBuy;
+ *   caller still gates on anisette_url active).
  * - Symlink (ELOOP), non-root, group/world-writable, FIFO, directory, oversized (>64 B), or I/O error
  *   -> fail-closed RW_AUTH_NATIVE_OFF.
  */

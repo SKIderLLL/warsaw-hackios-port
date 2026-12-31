@@ -10,8 +10,8 @@
 #   lib/libredwood26_store.dylib  (arm64e, /annibale/lib/...)
 #   lib/libredwood26_fp.dylib     (arm64e, /annibale/lib/...)
 #   bin/redwood_fpdec             (arm64e, pure C, /dev/hakios_fp client)
-#   bin/redwood_anisetted         (arm64e, C++20, 127.0.0.1:6969 + fp_enroll)
-#   bin/redwood_nacd              (arm64 non-PAC, C++20, 127.0.0.1:19836 + zero-VM APNs)
+#   bin/redwood_anisetted         (arm64e, C++20, 127.0.0.1:6969 + fp_enroll + login_code / apple-auth v0.1.6)
+#   bin/redwood_nacd              (arm64 non-PAC, C++20, 127.0.0.1:19836 + zero-VM APNs + -lcompression)
 #   bin/warsaw_v78_ctl            (arm64e, pure C CLI)
 #   LaunchDaemons/com.redwood.{anisetted,nacd}.plist
 #   etc/inject.conf               (updated with v78 store + fp lines)
@@ -84,7 +84,7 @@ echo "  [3/6] redwood_fpdec OK"
 "$CODESIGN" -v "$OUT/warsaw_v78_ctl"
 echo "  [4/6] warsaw_v78_ctl OK"
 
-# 5. arm64e redwood_anisetted (Anisette v3 + zero-VM fp_enroll + kqueue fpdec)
+# 5. arm64e redwood_anisetted (Anisette v3 / apple-auth v0.1.6 + login_code + zero-VM fp_enroll + kqueue fpdec)
 "$CXX" -arch arm64e -isysroot "$SDK" "-miphoneos-version-min=${IOS_MIN}" \
   -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror -Wno-error=unused-function \
   -DRW_FPDEC_BIN_DEFAULT='"/annibale/bin/redwood_fpdec"' \
@@ -101,9 +101,9 @@ echo "  [4/6] warsaw_v78_ctl OK"
 "$CODESIGN" -f -s - "$OUT/redwood_anisetted"
 "$CODESIGN" -v "$OUT/redwood_anisetted"
 ! "$OTOOL" -L "$OUT/redwood_anisetted" | grep -q "PrivateFrameworks"
-echo "  [5/6] redwood_anisetted OK"
+echo "  [5/6] redwood_anisetted OK (apple-auth v0.1.6 + login_code)"
 
-# 6. pure arm64 (non-PAC) redwood_nacd (zero-VM Unicorn W^X NAC + APNs auto-minter)
+# 6. pure arm64 (non-PAC) redwood_nacd (zero-VM Unicorn W^X NAC + APNs auto-minter + -lcompression)
 NAC_IOSSTORE_CPP="$DEPS_DIR/arm64/iOSStore/app/src/main/cpp"
 "$CXX" -target "arm64-apple-ios${IOS_MIN}" -isysroot "$SDK" \
   -std=c++20 -O2 -fobjc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations -Wno-error=unused-function \
@@ -113,7 +113,7 @@ NAC_IOSSTORE_CPP="$DEPS_DIR/arm64/iOSStore/app/src/main/cpp"
   "$USR/redwood_nacd.mm" \
   "$DEPS_DIR/arm64/lib/libipa_nac_ios.a" \
   "$DEPS_DIR/arm64/lib/libunicorn_arm64.a" \
-  -framework Foundation -framework Security -lz -lpthread \
+  -framework Foundation -framework Security -lz -lpthread -lcompression \
   -o "$OUT/redwood_nacd"
 "$CODESIGN" -f -s - --entitlements "$USR/redwood_nacd.entitlements" "$OUT/redwood_nacd"
 "$CODESIGN" -v "$OUT/redwood_nacd"
@@ -121,7 +121,7 @@ file "$OUT/redwood_nacd" | grep -q "arm64"
 ! file "$OUT/redwood_nacd" | grep -q "arm64e"
 ! "$OTOOL" -L "$OUT/redwood_nacd" | grep -q "PrivateFrameworks"
 nm "$OUT/redwood_nacd" | grep -F "ipatool_jit_write_protect" >/dev/null
-echo "  [6/6] redwood_nacd OK (strict W^X + dynamic-codesigning)"
+echo "  [6/6] redwood_nacd OK (strict W^X + dynamic-codesigning + -lcompression)"
 
 # Stage binaries, dylibs, and LaunchDaemons into root/
 install -m 0755 "$OUT/libredwood26_fp.dylib" "$ROOT_DIR/lib/libredwood26_fp.dylib"
@@ -167,7 +167,7 @@ store_line = (
     "passd itunescloudd amsondevicestoraged adprivacyd promotedcontentd absd "
     "installd installcoordinationd cdpd cloudd bird cloudphotod dataaccessd "
     "calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled "
-    "syncdefaultsd gamed"
+    "syncdefaultsd gamed icloudmailagent mstreamd"
 )
 
 lines.append(fp_line)
