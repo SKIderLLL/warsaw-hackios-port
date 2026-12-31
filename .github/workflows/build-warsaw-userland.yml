@@ -162,8 +162,11 @@ jobs:
           cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
           mkdir -p "$RUNNER_TEMP/artifacts"
           git -C ../../hackios-xnu-kernel apply "$GITHUB_WORKSPACE/overlays/nativemetal/metal-plugin.patch"
+          git -C .. apply --directory=userland "$GITHUB_WORKSPACE/overlays/nativemetal/sb-metal.patch"
           IOS=../ios26 COMPILE_ONLY=1 SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/userland-build.log"
           cp "$RUNNER_TEMP/artifacts/libNativeMetalA830.dylib" root/lib/
+          # sb_metal_experiment registers the device after Metal initializes its device array.
+          mv root/lib/AnnibaleMetal.bundle root/lib/AnnibaleMetal.bundle.disabled
           ls -lh root/
 
       - name: Cache v78 zero-VM static deps (apple-auth, mbedtls, unicorn, iOSStore)

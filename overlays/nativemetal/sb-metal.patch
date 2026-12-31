@@ -1,0 +1,30 @@
+--- a/src/inject/sb_metal_experiment.m
++++ b/src/inject/sb_metal_experiment.m
+@@ -30,6 +30,27 @@
+ 
+ static id<MTLDevice> register_device(const char *path, BOOL software)
+ {
++    const char *air = getenv("ANNIBALE_USE_AIR");
++    BOOL native = !air || strcmp(air, "1") != 0;
++    if (native) {
++        stage("NativeMetalA830 discovery");
++        id before = MTLCreateSystemDefaultDevice();
++        if (before) return before;
++        void *lib = dlopen("/annibale/lib/libNativeMetalA830.dylib", RTLD_NOW | RTLD_LOCAL);
++        id (*create)(io_service_t) = lib ? dlsym(lib, "nm_v2_create_device_for_port") : NULL;
++        if (!create) { fail(dlerror()); return nil; }
++        void (*add)(id) = dlsym(RTLD_DEFAULT, "MTLAddDevice");
++        if (!add) { fail(dlerror()); return nil; }
++        io_service_t port = IOServiceGetMatchingService(0, IOServiceMatching("IOAcceleratorES"));
++        if (!port) { fail("IOAcceleratorES unavailable"); return nil; }
++        stage("NativeMetalA830 create");
++        id device = create(port);
++        IOObjectRelease(port);
++        if (!device) { fail("NativeMetalA830 creation failed"); return nil; }
++        stage("NativeMetalA830 register");
++        add(device);
++        return device;
++    }
+     stage("default device before registration");
+     id<MTLDevice> before = MTLCreateSystemDefaultDevice();
+     fprintf(stderr, "sbmetal26: default_before=%s\n", before ? object_getClassName(before) : "nil");
