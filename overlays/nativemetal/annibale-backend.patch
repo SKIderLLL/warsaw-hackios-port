@@ -18,10 +18,18 @@ index ab03516..c61d7e1 100644
      } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                 (!a740_early_preamble_enabled() || early_preamble_disabled())) {
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 8b936fd..ee188ad 100644
+index 8b936fd..721df4a 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -1725,29 +1725,11 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
+@@ -9,6 +9,7 @@
+ #endif
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
++#import <Accelerate/Accelerate.h>
+ #if __has_include(<IOSurface/IOSurface.h>)
+ #import <IOSurface/IOSurface.h>
+ #else
+@@ -1725,29 +1726,11 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
                             userInfo:@{NSLocalizedDescriptionKey: msg ?: @"NativeAdrenoMetalV2 error"}];
  }
  
@@ -56,7 +64,7 @@ index 8b936fd..ee188ad 100644
  }
  
  // Strict Phase 5 `import ro` allowlist: ONLY map imported IOSurface textures GPU read-only
-@@ -7529,26 +7511,12 @@ nmv2_ios_root_unlocked:
+@@ -7529,26 +7512,12 @@ nmv2_ios_root_unlocked:
      const uint16_t rootLayout = wantUbwc4 ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
      NmV2ResourceInfo rootInfo{};
      uint32_t effGpuAccess = effWantRo ? 1u : 3u;
@@ -86,7 +94,7 @@ index 8b936fd..ee188ad 100644
      if (rc != NM_V2_OK) {
          if (rootInfo.token_id != 0) {
              // P1 #2: Kernel BO_IMPORT+BO_MAP succeeded, registry rejected, and rollback BO_FREE
-@@ -28581,10 +28549,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28581,10 +28550,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          // `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate`, `finishExternalUpdate`
          // synchronously drains `_rtSubmitExecutor` before returning to SkyLight / DPU scanout, so
          // IOSurface-writing mid-frame CBs can also offload safely with zero DPU manifest race.
@@ -98,7 +106,7 @@ index 8b936fd..ee188ad 100644
          const BOOL isWs = nm_v2_is_window_server_proc();
          BOOL wsInExtUpdate = NO;
          if (isWs && pthread_main_np() != 0 &&
-@@ -28644,12 +28609,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28644,12 +28610,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
  }
  - (BOOL)commitAndWaitUntilSubmitted {
      [self _waitForActiveEncodersBeforeCommit];
@@ -112,7 +120,62 @@ index 8b936fd..ee188ad 100644
      const BOOL isWs = nm_v2_is_window_server_proc();
      if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
          gNmCpuProf.wsCommitAndWait.fetch_add(1u, std::memory_order_relaxed);
-@@ -48287,7 +48247,7 @@ static Class nm_v2_metal_device_class(void) {
+@@ -41858,6 +41819,54 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         (ycbcrFmt != NM_FMT_NONE) &&
+         (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+ 
++    // Warsaw snapshots: Adreno samples combined NV12 as raw Y/Cb/Cr.
++    // Convert only the compositor's combined 8-bit view, never the individual planes.
++    if (bindBiPlanarYCbCr && ycbcrFmt != NM_FMT_YCBCR_P010 &&
++        nm_v2_is_compositor_name(getprogname()) && rawMtlFmt == 500) {
++        size_t w = desc.width, h = desc.height;
++        if (w > IOSurfaceGetWidthOfPlane(iosurface, 0) || h > IOSurfaceGetHeightOfPlane(iosurface, 0) ||
++            (w+1)/2 > IOSurfaceGetWidthOfPlane(iosurface, 1) || (h+1)/2 > IOSurfaceGetHeightOfPlane(iosurface, 1)) {
++            fprintf(stderr, "NativeMetalA830: invalid NV12 size\n");
++            return nil;
++        }
++        static auto matrixOf = (int (*)(IOSurfaceRef, unsigned *))dlsym(RTLD_DEFAULT, "IOSurfaceGetYCbCrMatrix");
++        unsigned matrix = 0;
++        if (!matrixOf || matrixOf(iosurface, &matrix)) {
++            fprintf(stderr, "NativeMetalA830: missing YCbCr matrix\n");
++            return nil;
++        }
++        auto coeffs = matrix == 1 ? kvImage_YpCbCrToARGBMatrix_ITU_R_709_2 : kvImage_YpCbCrToARGBMatrix_ITU_R_601_4;
++        vImage_YpCbCrPixelRange range = ycbcrFmt == NM_FMT_YCBCR_420F
++            ? vImage_YpCbCrPixelRange{0,128,255,255,255,0,255,0}
++            : vImage_YpCbCrPixelRange{16,128,235,240,255,0,255,0};
++        vImage_YpCbCrToARGB conv;
++        if (vImageConvert_YpCbCrToARGB_GenerateConversion(coeffs, &range, &conv,
++                kvImage420Yp8_CbCr8, kvImageARGB8888, 0) || IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr)) {
++            fprintf(stderr, "NativeMetalA830: NV12 setup failed\n");
++            return nil;
++        }
++        vImage_Buffer y = {IOSurfaceGetBaseAddressOfPlane(iosurface, 0), h, w, IOSurfaceGetBytesPerRowOfPlane(iosurface, 0)};
++        vImage_Buffer uv = {IOSurfaceGetBaseAddressOfPlane(iosurface, 1), (h+1)/2, (w+1)/2, IOSurfaceGetBytesPerRowOfPlane(iosurface, 1)};
++        vImage_Buffer rgb = {malloc(w*h*4), h, w, w*4};
++        const uint8_t bgra[] = {3,2,1,0};
++        auto rc = rgb.data ? vImageConvert_420Yp8_CbCr8ToARGB8888(&y, &uv, &rgb, &conv, bgra, 255, 0) : kvImageMemoryAllocationError;
++        IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++        if (rc) {
++            free(rgb.data);
++            fprintf(stderr, "NativeMetalA830: NV12 conversion failed %ld\n", (long)rc);
++            return nil;
++        }
++        MTLTextureDescriptor *view = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++            width:w height:h mipmapped:NO];
++        view.usage = MTLTextureUsageShaderRead;
++        view.storageMode = MTLStorageModeShared;
++        id<MTLTexture> tex = [self newTextureWithDescriptor:view];
++        if (!tex) fprintf(stderr, "NativeMetalA830: NV12 allocation failed\n");
++        [tex replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:rgb.data bytesPerRow:rgb.rowBytes];
++        free(rgb.data);
++        return tex;
++    }
++
+     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
+     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
+     const IOReturn lockRc = IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+@@ -48287,7 +48296,7 @@ static Class nm_v2_metal_device_class(void) {
      if (!self) return nil;
  #endif
  
@@ -121,7 +184,7 @@ index 8b936fd..ee188ad 100644
          return nil;
      }
      NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
-@@ -48793,3 +48753,8 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
+@@ -48793,3 +48802,8 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
  #endif
  
  #pragma clang diagnostic pop

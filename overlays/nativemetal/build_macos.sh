@@ -66,7 +66,7 @@ lib=libNativeMetalA830.dylib
 clang++ "${target[@]}" -dynamiclib -install_name "@rpath/$lib" "${objects[@]}" \
     nm/target/arm64e-apple-ios/release/libnative_metal_v2_ffi.a "${libs[@]/#/build/}" \
     -Wl,-dead_strip -lobjc -lz -framework Foundation -framework Metal -framework IOSurface \
-    -framework CoreFoundation -framework QuartzCore -framework IOKit -o "$lib"
+    -framework CoreFoundation -framework Accelerate -framework QuartzCore -framework IOKit -o "$lib"
 strip -x "$lib"
 codesign -f -s - --identifier com.annibale.NativeMetalA830 "$lib"
 otool -L "$lib" | tee deps.txt
