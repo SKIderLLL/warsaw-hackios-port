@@ -1,0 +1,521 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index ab03516..c61d7e1 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -312,10 +312,10 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+     if (alias_rt_disabled()) {
+         ctx->dev_info.props.has_alias_rt = false;
+     }
+-    if (a7xx_gen3_props) {
+-        // Adreno 750 (a7xx_gen3) and Adreno 830 keep early preambles enabled by default (Mesa
+-        // a7xx_base has_early_preamble=True); allow opt-out via NM_AIR_DISABLE_EARLY_PREAMBLE=1
+-        // for A/B debugging.
++    if (chip_id == NM_AIR_CHIP_ADRENO_830) {
++        // Early ldc.u can miss dirty UCHE lines from the preceding dispatch.
++        ctx->dev_info.props.has_early_preamble = false;
++    } else if (a7xx_gen3_props) {
+         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
+                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 8b936fd..ee188ad 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1725,29 +1725,11 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
+                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"NativeAdrenoMetalV2 error"}];
+ }
+ 
+-// Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
+-static BOOL nm_check_publish_marker(void) {
+-    Dl_info info{};
+-    if (!dladdr((const void *)&nm_check_publish_marker, &info) || !info.dli_fname) {
+-        return YES;
+-    }
+-    NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
+-#if TARGET_OS_OSX
+-    // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+-    NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
+-        stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+-#else
+-    // Flat iOS bundle: .../GPUBundles/NativeAdrenoMetal.bundle/NativeAdrenoMetal
+-    NSString *bundleDir = [exePath stringByDeletingLastPathComponent];
+-#endif
+-    NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
+-    NSString *marker = [gpuBundlesDir stringByAppendingPathComponent:@"NativeAdrenoMetal.publish"];
+-    if (access(marker.fileSystemRepresentation, F_OK) == 0) {
+-        return YES;
+-    }
+-    // Also honor explicit env override for standalone CLI harness testing on macOS.
+-    const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
+-    return (env && env[0] == '1') ? YES : NO;
++// nm_v2_resource_alloc_ex imports synchronously on the calling thread.
++static thread_local uint64_t surfaceBase;
++static thread_local uint32_t surfaceID;
++extern "C" uint32_t warsaw_surface_id(uint64_t base) {
++    return base == surfaceBase ? surfaceID : 0;
+ }
+ 
+ // Strict Phase 5 `import ro` allowlist: ONLY map imported IOSurface textures GPU read-only
+@@ -7529,26 +7511,12 @@ nmv2_ios_root_unlocked:
+     const uint16_t rootLayout = wantUbwc4 ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+     NmV2ResourceInfo rootInfo{};
+     uint32_t effGpuAccess = effWantRo ? 1u : 3u;
++    surfaceBase = pageAlignedBase;
++    surfaceID = iosurfaceId;
+     int32_t rc = nm_v2_resource_alloc_ex(
+         _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, rootLayout,
+         width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+-    if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
+-        (rc == NM_V2_ERR_BACKEND || rc == NM_V2_ERR_PLAN)) {
+-        // Recover ONCE from hidden physical-page aliases (different VA/ID) or BO/IOVA/resident
+-        // pressure by purging all idle RO roots (also retrying if another thread concurrently
+-        // drained idle roots during our failed import!).
+-        const BOOL purged = [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:YES];
+-        if (purged || hadIdleBeforeImport) {
+-            [_ioSurfaceRootCond lock];
+-            importEpoch = _ioSurfaceCacheEpoch;
+-            [_ioSurfaceRootCond unlock];
+-            effGpuAccess = effWantRo ? 1u : 3u;
+-            rootInfo = NmV2ResourceInfo{};
+-            rc = nm_v2_resource_alloc_ex(
+-                _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, rootLayout,
+-                width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+-        }
+-    }
++    surfaceID = 0;
+     if (rc != NM_V2_OK) {
+         if (rootInfo.token_id != 0) {
+             // P1 #2: Kernel BO_IMPORT+BO_MAP succeeded, registry rejected, and rollback BO_FREE
+@@ -28581,10 +28549,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         // `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate`, `finishExternalUpdate`
+         // synchronously drains `_rtSubmitExecutor` before returning to SkyLight / DPU scanout, so
+         // IOSurface-writing mid-frame CBs can also offload safely with zero DPU manifest race.
+-        static const BOOL sWsInlineCommit = []() -> BOOL {
+-            const char *e = getenv("NM_V2_WS_INLINE_COMMIT");
+-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+-        }();
++        const BOOL sWsInlineCommit = YES;
+         const BOOL isWs = nm_v2_is_window_server_proc();
+         BOOL wsInExtUpdate = NO;
+         if (isWs && pthread_main_np() != 0 &&
+@@ -28644,12 +28609,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
+     [self _waitForActiveEncodersBeforeCommit];
+-    static const BOOL sWsSyncCaw = []() -> BOOL {
+-        const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
+-        const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
+-        return ((e1 && e1[0] != '\0' && e1[0] != '0') ||
+-                (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
+-    }();
++    const BOOL sWsSyncCaw = YES;
+     const BOOL isWs = nm_v2_is_window_server_proc();
+     if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+         gNmCpuProf.wsCommitAndWait.fetch_add(1u, std::memory_order_relaxed);
+@@ -48287,7 +48247,7 @@ static Class nm_v2_metal_device_class(void) {
+     if (!self) return nil;
+ #endif
+ 
+-    if (!port || !nm_check_publish_marker()) {
++    if (!port) {
+         return nil;
+     }
+     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+@@ -48793,3 +48753,8 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
+ #endif
+ 
+ #pragma clang diagnostic pop
++
++extern "C" __attribute__((visibility("default"), ns_returns_retained))
++id nm_v2_create_device_for_port(io_service_t port) {
++    return [[NativeAdrenoMetalDevice alloc] initWithAcceleratorPort:port];
++}
+diff --git a/rust/backend-xnu-adreno/src/annibale.rs b/rust/backend-xnu-adreno/src/annibale.rs
+new file mode 100644
+index 0000000..1ad1a4c
+--- /dev/null
++++ b/rust/backend-xnu-adreno/src/annibale.rs
+@@ -0,0 +1,213 @@
++// AnnibaleGPU.cpp externalMethod. Input and output use the same MSM record.
++use crate::abi::*;
++use crate::XnuAdrenoError as Error;
++use super::XnuAdrenoTransport;
++use std::mem::size_of;
++
++#[link(name = "IOKit", kind = "framework")]
++unsafe extern "C" {
++    static mach_task_self_: u32;
++    fn IOServiceMatching(name: *const i8) -> *mut std::ffi::c_void;
++    fn IOServiceGetMatchingService(port: u32, dict: *mut std::ffi::c_void) -> u32;
++    fn IOObjectRelease(port: u32) -> i32;
++    fn IOServiceOpen(service: u32, task: u32, kind: u32, connection: *mut u32) -> i32;
++    fn IOServiceClose(connection: u32) -> i32;
++    fn IOConnectCallStructMethod(c: u32, sel: u32, src: *const u8, len: usize,
++                                 dst: *mut u8, out: *mut usize) -> i32;
++    fn IOConnectMapMemory64(c: u32, token: u32, task: u32, addr: *mut u64, size: *mut u64, flags: u32) -> i32;
++    fn IOConnectUnmapMemory64(c: u32, token: u32, task: u32, addr: u64) -> i32;
++    fn clock_gettime_nsec_np(clock: u32) -> u64;
++    fn warsaw_surface_id(base: u64) -> u32;
++}
++
++fn check(method: u32, status: i32) -> Result<(), Error> {
++    if status == 0 { return Ok(()); }
++    eprintln!("AnnibaleGPU: method {method:#x} failed {status:#x}");
++    Err(Error::IoKitError { method, status })
++}
++
++pub struct IoKitAdrenoTransport(u32);
++impl IoKitAdrenoTransport {
++    pub fn open(_: u32) -> Result<Self, Error> {
++        let mut c = 0;
++        unsafe {
++            let gpu = IOServiceGetMatchingService(0, IOServiceMatching(c"AnnibaleGPU".as_ptr()));
++            if gpu == 0 {
++                eprintln!("AnnibaleGPU: service missing");
++                return Err(Error::InvalidArgument("AnnibaleGPU"));
++            }
++            let kr = IOServiceOpen(gpu, mach_task_self_, 0, &mut c);
++            IOObjectRelease(gpu);
++            check(0, kr)?;
++        }
++        Ok(Self(c))
++    }
++    pub fn wait_fence_handle(&self) -> Option<(u32, u32)> { Some((self.0, 0)) }
++}
++impl Drop for IoKitAdrenoTransport {
++    fn drop(&mut self) { unsafe { IOServiceClose(self.0); } }
++}
++impl XnuAdrenoTransport for IoKitAdrenoTransport {
++    fn call_tunnel(&mut self, m: u32, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
++        call_tunnel_raw(self.0, 0, m, input, output)
++    }
++    fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), Error> {
++        map_cpu_view_raw(self.0, token)
++    }
++    fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), Error> {
++        unmap_cpu_view_raw(self.0, token, addr)
++    }
++}
++pub fn map_cpu_view_raw(c: u32, token: u32) -> Result<(*mut u8, usize), Error> {
++    let (mut addr, mut len) = (0, 0);
++    check(method::BO_CPU_MAP, unsafe {
++        IOConnectMapMemory64(c, token, mach_task_self_, &mut addr, &mut len, 1)
++    })?;
++    Ok((addr as *mut u8, len as usize))
++}
++pub fn unmap_cpu_view_raw(c: u32, token: u32, addr: *mut u8) -> Result<(), Error> {
++    check(method::BO_CPU_UNMAP, unsafe {
++        IOConnectUnmapMemory64(c, token, mach_task_self_, addr as u64)
++    })
++}
++
++// All MSM records below are padding-free and passed by value.
++fn ioctl<T: Copy>(c: u32, sel: u32, input: T) -> Result<T, Error> {
++    let mut out = input;
++    let mut len = size_of::<T>();
++    check(sel, unsafe {
++        IOConnectCallStructMethod(c, sel, (&input as *const T).cast(), len,
++                                  (&mut out as *mut T).cast(), &mut len)
++    })?;
++    Ok(out)
++}
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct Info { handle: u32, key: u32, value: u64, len: u32, pad: u32 }
++fn param(c: u32, key: u32) -> Result<u64, Error> {
++    Ok(ioctl(c, 0x40, Info { handle: 0x10, key, ..Info::default() })?.value)
++}
++fn iova(c: u32, handle: u32) -> Result<u64, Error> {
++    Ok(ioctl(c, 0x43, Info { handle, key: 1, ..Info::default() })?.value)
++}
++pub fn poll_status_tunnel_raw(c: u32, _: u32) -> Result<NativeAdrenoAbiStatus, Error> {
++    Ok(NativeAdrenoAbiStatus { faults: param(c, 9)?, suspends: param(c, 10)? })
++}
++pub fn wait_fence_tunnel_raw(c: u32, _: u32, fence: u64, ns: u64) -> Result<(), Error> {
++    // kMsmWaitFence takes an absolute Darwin CLOCK_MONOTONIC deadline.
++    let end = unsafe { clock_gettime_nsec_np(6) }.saturating_add(ns);
++    ioctl(c, 0x47, [fence, end / 1_000_000_000, end % 1_000_000_000, 0])?;
++    Ok(())
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct Bo { flags: u32, handle: u32, presumed: u64 }
++#[repr(C)]
++struct Cmd { kind: u32, index: u32, offset: u32, size: u32, pad: u32, nrelocs: u32, relocs: u64 }
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct Submit {
++    flags: u32, fence: u32, nr_bos: u32, nr_cmds: u32, bos: u64, cmds: u64,
++    fence_fd: i32, queue: u32, sync: [u64; 4],
++}
++pub fn submit(c: u32, queue: u64, ibs: &[NativeAdrenoAbiSubmitBuffer],
++              imports: &[(u64, u64)]) -> Result<u64, Error> {
++    let n = ibs.len();
++    let mut bos = Vec::with_capacity(n + imports.len());
++    let mut cmds = Vec::with_capacity(n);
++    // IBs can point inside the same PM4 arena. The kernel adds submit_offset to the BO base.
++    for ib in ibs {
++        let handle = ib.handle as u32;
++        let base = iova(c, handle)?;
++        let offset = ib.iova.checked_sub(base).and_then(|v| u32::try_from(v).ok())
++            .ok_or(Error::InvalidArgument("IB offset"))?;
++        cmds.push(Cmd { kind: 1, index: bos.len() as u32, offset, size: ib.bytes as u32,
++                        pad: 0, nrelocs: 0, relocs: 0 });
++        bos.push(Bo { flags: 1, handle, presumed: base });
++    }
++    for &(handle, flags) in imports {
++        bos.push(Bo { flags: flags as u32, handle: handle as u32, presumed: 0 });
++    }
++    // All submissions share RB0, so prior same-queue dependencies are ordered by hardware.
++    let result = ioctl(c, 0x46, Submit {
++        flags: 0x10, nr_bos: bos.len() as u32, nr_cmds: n as u32,
++        bos: bos.as_ptr() as u64, cmds: cmds.as_ptr() as u64,
++        fence_fd: -1, queue: queue as u32, ..Submit::default()
++    })?;
++    Ok(result.fence as u64)
++}
++
++fn read<T: AbiWirePod>(bytes: &[u8]) -> T {
++    assert_eq!(bytes.len(), size_of::<T>());
++    unsafe { bytes.as_ptr().cast::<T>().read_unaligned() }
++}
++pub fn call_tunnel_raw(c: u32, _: u32, m: u32, input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
++    macro_rules! reply { ($v:expr) => { out.copy_from_slice(as_bytes(&$v)) }; }
++    match m {
++        method::QUERY => reply!(NativeAdrenoAbiParams {
++            abi_version: NATIVE_ADRENO_ABI_VERSION, input_bits: 39, output_bits: 40,
++            flags: params_flags::HOST_IMPORT, max_bo_bytes: 256 << 20,
++        }),
++        method::GET_DEVICE_INFO => {
++            if param(c, 7)? != 1 || param(c, 1)? != 830 {
++                eprintln!("AnnibaleGPU: need A830 with preemption off");
++                return Err(Error::InvalidArgument("single ring A830"));
++            }
++            reply!(NativeAdrenoAbiDeviceInfo {
++                chip_id: param(c, 3)? as u32, gmem_bytes: param(c, 2)? as u32,
++                gmem_base: param(c, 6)?, uche_trap_base: param(c, 0x14)?,
++                va_start: 1 << 32, va_size: 60 << 30, highest_bank_bit: param(c, 0x10)? as u32,
++                ubwc_swizzle: 6, macrotile_mode: 1, ubwc_version: 5, flags: 0, reserved: 0,
++            });
++        }
++        method::GET_STATUS => reply!(poll_status_tunnel_raw(c, 0)?),
++        method::CREATE_QUEUE => {
++            let q = ioctl(c, 0x4a, [0u32; 3])?;
++            reply!(NativeAdrenoAbiQueueReply { queue: q[2] as u64 });
++        }
++        method::CLOSE_QUEUE => { ioctl(c, 0x4b, read::<NativeAdrenoAbiQueue>(input).queue as u32)?; }
++        method::BO_ALLOC => {
++            let req = read::<NativeAdrenoAbiBoAlloc>(input);
++            let gem = ioctl(c, 0x42, [req.bytes, 0])?;
++            reply!(NativeAdrenoAbiBoAllocReply { handle: gem[1] >> 32 });
++        }
++        method::BO_IMPORT => {
++            let req = read::<NativeAdrenoAbiBoImport>(input);
++            let sid = unsafe { warsaw_surface_id(req.address) };
++            let handle = if sid == 0 {
++                ioctl(c, 0x7c, [req.address, req.bytes, 0])?[2] as u32
++            } else {
++                let mut surface = [0u32; 10];
++                surface[0] = sid;
++                ioctl(c, 0x7e, surface)?[1]
++            };
++            reply!(NativeAdrenoAbiBoAllocReply { handle: handle as u64 });
++        }
++        method::BO_MAP => {
++            let handle = read::<NativeAdrenoAbiBoMap>(input).handle;
++            reply!(NativeAdrenoAbiBoMapReply { iova: iova(c, handle as u32)? });
++        }
++        method::BO_CPU_MAP => {
++            let token = read::<NativeAdrenoAbiBoCpuMap>(input).handle as u32;
++            reply!(NativeAdrenoAbiBoCpuMapReply { token, ..Default::default() });
++        }
++        // IOConnectUnmapMemory64 already released the CPU mapping. Priority is fixed at zero.
++        method::BO_CPU_UNMAP | method::SET_PRIORITY => {}
++        method::BO_FREE => { ioctl(c, 0x09, read::<NativeAdrenoAbiBoFree>(input).handle)?; }
++        method::SUBMIT => {
++            let mut s = NativeAdrenoAbiSubmitScoped::default();
++            as_bytes_mut(&mut s)[..input.len()].copy_from_slice(input);
++            let n = s.buffer_count as usize;
++            let count = (s.reserved & NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK) as usize;
++            let imports: Vec<_> = s.buffers[n..n + count].iter().map(|b| (b.handle, b.bytes)).collect();
++            reply!(NativeAdrenoAbiSubmitReply { fence: submit(c, s.queue, &s.buffers[..n], &imports)? });
++        }
++        method::WAIT_FENCE => {
++            let req = read::<NativeAdrenoAbiWaitFence>(input);
++            wait_fence_tunnel_raw(c, 0, req.fence, req.timeout_ns)?;
++        }
++        _ => return Err(Error::UnsupportedMethod(m)),
++    }
++    Ok(out.len())
++}
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 4bfb8fc..db9b19d 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -256,6 +256,7 @@ fn is_window_server_process() -> bool {
+ struct IovaAllocator {
+     /// Non-overlapping, non-adjacent free intervals: `start_va -> length_bytes`.
+     free_ranges: BTreeMap<u64, u64>,
++    kernel_free: u64,
+ }
+ 
+ impl IovaAllocator {
+@@ -265,10 +266,15 @@ impl IovaAllocator {
+         }
+         let mut free_ranges = BTreeMap::new();
+         free_ranges.insert(va_start, va_size);
+-        Ok(Self { free_ranges })
++        Ok(Self { free_ranges, kernel_free: va_size })
+     }
+ 
+     fn alloc(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
++        // Annibale assigns the GPU address at GEM_NEW/import. Only account for bytes here.
++        if cfg!(target_os = "ios") {
++            self.kernel_free = self.kernel_free.checked_sub(size).ok_or(XnuAdrenoError::VaSpaceExhausted)?;
++            return Ok(0);
++        }
+         let page = u64::from(ADRENO740_PAGE_BYTES);
+         let min_align = align.max(page);
+         if size == 0 || !min_align.is_power_of_two() {
+@@ -368,6 +374,10 @@ impl IovaAllocator {
+     }
+ 
+     fn free(&mut self, addr: u64, size: u64) {
++        if cfg!(target_os = "ios") {
++            self.kernel_free += size;
++            return;
++        }
+         if size == 0 {
+             return;
+         }
+@@ -402,6 +412,7 @@ impl IovaAllocator {
+     }
+ 
+     fn free_bytes(&self) -> u64 {
++        if cfg!(target_os = "ios") { return self.kernel_free; }
+         self.free_ranges.values().copied().sum()
+     }
+ 
+@@ -3034,7 +3045,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         if segments.is_empty() {
+             return Err(XnuAdrenoError::EmptySubmission);
+         }
+-        if segments.len() > NATIVE_ADRENO_ABI_MAX_BUFFERS {
++        if segments.len() > 82 {
+             return Err(XnuAdrenoError::TooManyIbs(segments.len()));
+         }
+         if let Some(wf) = wait_fence {
+@@ -3809,7 +3820,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         if segments.is_empty() {
+             return Err(XnuAdrenoError::EmptySubmission);
+         }
+-        if segments.len() > NATIVE_ADRENO_ABI_MAX_BUFFERS {
++        if segments.len() > 82 {
+             return Err(XnuAdrenoError::TooManyIbs(segments.len()));
+         }
+         if let Some(wf) = wait_fence {
+@@ -3876,6 +3887,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     .map(|&(h, _, is_write, _)| (h, if is_write { 3u64 } else { 1u64 }))
+                     .collect(),
+             )
++        } else if cfg!(target_os = "ios") {
++            // An incomplete list must still advance surface->drawn for every possible writer.
++            Some(self.bos.values().filter(|bo| bo.is_imported)
++                .map(|bo| (bo.handle, 3)).collect())
+         } else {
+             None
+         };
+@@ -5047,6 +5062,14 @@ pub fn execute_prepared_submit_tunnel_raw(
+         manifest_used: false,
+     };
+ 
++    // MSM accepts a separate BO vector, independent of the 160-entry inline ABI limit.
++    #[cfg(target_os = "ios")]
++    if let Some(imports) = &prep.scoped_entries {
++        let ibs = &prep.sub.buffers[..prep.sub.buffer_count as usize];
++        out.res = transport::iokit::submit(connect, prep.sub.queue, ibs, imports)
++            .map(|fence| NativeAdrenoAbiSubmitReply { fence });
++        return out;
++    }
+     if prep.use_manifest && prep.manifest_flex_active {
+         let n_ib = prep.sub.buffer_count as usize;
+         if n_ib <= NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS {
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index 2f9ab8d..2a30410 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -262,7 +262,11 @@ pub trait XnuAdrenoTransport: Send {
+ // ============================================================================
+ // Real macOS / XNU IOKit Transport (`AGXAccelerator` open type 0x4147)
+ // ============================================================================
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(target_os = "ios")]
++#[path = "annibale.rs"]
++pub mod iokit;
++
++#[cfg(target_os = "macos")]
+ pub mod iokit {
+     use core::ptr::{read_volatile, write_volatile};
+     use core::sync::atomic::{fence, Ordering};
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+index 585c606..dbd05a9 100644
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -26,15 +26,15 @@ extern "C" {
+ #define NM_ADRENO740_HIGHEST_BANK_BIT     UINT32_C(16)
+ #define NM_ADRENO740_UBWC_SWIZZLE         UINT32_C(6)
+ #define NM_ADRENO740_MACROTILE_MODE       UINT32_C(1)
+-#define NM_ADRENO740_LINEAR_ALIGN_BGRA8   UINT32_C(256)
+-#define NM_ADRENO740_LINEAR_ALIGN_RGBA16F UINT32_C(512)
++#define NM_ADRENO740_LINEAR_ALIGN_BGRA8   UINT32_C(64)
++#define NM_ADRENO740_LINEAR_ALIGN_RGBA16F UINT32_C(64)
+ #define NM_ADRENO740_PAGE_BYTES           UINT32_C(4096)
+ 
+-#define NM_GOP_SCANOUT_WIDTH              UINT32_C(3048)
+-#define NM_GOP_SCANOUT_HEIGHT             UINT32_C(2032)
++#define NM_GOP_SCANOUT_WIDTH              UINT32_C(1280)
++#define NM_GOP_SCANOUT_HEIGHT             UINT32_C(2772)
+ #define NM_GOP_SCANOUT_REFRESH_HZ         UINT32_C(120)
+-#define NM_GOP_SCANOUT_STRIDE_BYTES       UINT32_C(12192)
+-#define NM_GOP_SCANOUT_TOTAL_BYTES        UINT32_C(24774144)
++#define NM_GOP_SCANOUT_STRIDE_BYTES       UINT32_C(5120)
++#define NM_GOP_SCANOUT_TOTAL_BYTES        UINT32_C(14192640)
+ 
+ enum NmBackendKind {
+     NM_BACKEND_INVALID    = 0,
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+index bd4dfb0..77f1225 100644
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -20,7 +20,7 @@ pub const fn adreno_chip_generation(chip_id: u32) -> Option<u32> {
+ /// stays out until the A8XX register layout is emitted.
+ #[inline]
+ pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
+-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
++    adreno_chip_generation(chip_id).is_some()
+ }
+ pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
+ pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
+@@ -33,15 +33,15 @@ pub const ADRENO740_UBWC_VERSION: u32 = 4;
+ pub const ADRENO740_HIGHEST_BANK_BIT: u32 = 16;
+ pub const ADRENO740_UBWC_SWIZZLE: u32 = 6;
+ pub const ADRENO740_MACROTILE_MODE: u32 = 1;
+-pub const ADRENO740_LINEAR_ALIGN_BGRA8: u32 = 256;
+-pub const ADRENO740_LINEAR_ALIGN_RGBA16F: u32 = 512;
++pub const ADRENO740_LINEAR_ALIGN_BGRA8: u32 = 64;
++pub const ADRENO740_LINEAR_ALIGN_RGBA16F: u32 = 64;
+ pub const ADRENO740_PAGE_BYTES: u32 = 4096;
+ 
+-pub const GOP_SCANOUT_WIDTH: u32 = 3048;
+-pub const GOP_SCANOUT_HEIGHT: u32 = 2032;
++pub const GOP_SCANOUT_WIDTH: u32 = 1280;
++pub const GOP_SCANOUT_HEIGHT: u32 = 2772;
+ pub const GOP_SCANOUT_REFRESH_HZ: u32 = 120;
+-pub const GOP_SCANOUT_STRIDE_BYTES: u32 = 12_192;
+-pub const GOP_SCANOUT_TOTAL_BYTES: u32 = 24_774_144;
++pub const GOP_SCANOUT_STRIDE_BYTES: u32 = 5_120;
++pub const GOP_SCANOUT_TOTAL_BYTES: u32 = 14_192_640;
+ 
+ #[repr(u32)]
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -1,0 +1,26 @@
+diff --git a/tools/userland-driver/annibalemetal_device.inc b/tools/userland-driver/annibalemetal_device.inc
+--- a/tools/userland-driver/annibalemetal_device.inc
++++ b/tools/userland-driver/annibalemetal_device.inc
+@@ -75,5 +75,22 @@
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port
+ {
++	const char *air = getenv("ANNIBALE_USE_AIR");
++	if (!air || strcmp(air, "1") != 0) {
++		[self release];
++		void *lib = dlopen("/annibale/lib/libNativeMetalA830.dylib", RTLD_NOW | RTLD_LOCAL);
++		id (*create)(io_service_t) = lib ? dlsym(lib, "nm_v2_create_device_for_port") : NULL;
++		if (!create) {
++			fprintf(stderr, "NativeMetalA830: %s\n", dlerror());
++			return nil;
++		}
++		CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse,
++		                         kCFPreferencesCurrentApplication);
++		id device = create(port); /* +1, matching init ownership */
++		if (!device)
++			fprintf(stderr, "NativeMetalA830: device creation failed\n");
++		return device;
++	}
++
+ 	ensure_spi([self class]);
+ 	rw_stitch_install_hooks();
