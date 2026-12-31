@@ -11920,6 +11920,7 @@ hook_aias_request_with_url(id self, SEL _cmd, id url, id data, id clientInfo,
 				static NSString *const kGsaAniKeys[] = {
 					@"X-Apple-I-MD", @"X-Apple-I-MD-M",
 					@"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+					@"X-Apple-I-SRL-NO",
 				};
 				for (size_t i = 0; i < sizeof(kGsaAniKeys) / sizeof(kGsaAniKeys[0]); i++) {
 					id v = hdrs[kGsaAniKeys[i]];

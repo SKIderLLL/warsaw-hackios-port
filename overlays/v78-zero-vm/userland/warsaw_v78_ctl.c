@@ -404,10 +404,16 @@ main(int argc, char **argv)
 			return 0;
 		}
 		if (strcmp(argv[2], "reprovision") == 0) {
+			const char *url = "http://127.0.0.1:6969/reprovision";
+			if (argc >= 4) {
+				if (strcmp(argv[3], "mac") == 0) url = "http://127.0.0.1:6969/reprovision?platform=mac";
+				else if (strcmp(argv[3], "iphone") == 0 || strcmp(argv[3], "ios") == 0) url = "http://127.0.0.1:6969/reprovision?platform=iphone";
+				else { printf("Invalid platform (use mac or iphone)\n"); return 2; }
+			}
 			int ahttp = 0;
 			bool amid = false, aotp = false, alu = false;
 			uint64_t arinfo = 0ULL;
-			bool aok = probe_anisette_http("http://127.0.0.1:6969/reprovision", &ahttp, &amid, &aotp, &alu, &arinfo);
+			bool aok = probe_anisette_http(url, &ahttp, &amid, &aotp, &alu, &arinfo);
 			printf("ANISETTE_REPROVISION_%s http=%d mid=%d otp=%d lu=%d rinfo=%llu\n",
 			    aok ? "PASS" : "FAIL", ahttp, amid ? 1 : 0, aotp ? 1 : 0, alu ? 1 : 0, (unsigned long long)arinfo);
 			return aok ? 0 : 1;
@@ -519,6 +525,6 @@ main(int argc, char **argv)
 	if (strcmp(cmd, "apns-token") == 0) {
 		return cmd_apns_token(argc, argv);
 	}
-	printf("Usage: warsaw_v78_ctl <status|health|anisette <local|off|url|reprovision|reprovision-store>|test-anisette [url]|store-compat <on|off|status>|apns-token <status|set <hex>|clear>>\n");
+	printf("Usage: warsaw_v78_ctl <status|health|anisette <local|off|url|reprovision [mac|iphone]|reprovision-store>|test-anisette [url]|store-compat <on|off|status>|apns-token <status|set <hex>|clear>>\n");
 	return 2;
 }
