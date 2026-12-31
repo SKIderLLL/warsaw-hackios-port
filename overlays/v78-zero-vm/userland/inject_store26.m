@@ -5296,7 +5296,10 @@ rw_sapd_session(void)
 		cfg.timeoutIntervalForRequest = 16.0;
 		cfg.timeoutIntervalForResource = 20.0;
 		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 		cfg.HTTPShouldUsePipelining = NO;
+#pragma clang diagnostic pop
 		cfg.HTTPShouldSetCookies = NO;
 		cfg.HTTPCookieStorage = nil;
 		cfg.URLCache = nil;
@@ -15077,7 +15080,10 @@ rw_dd_session(void)
 		cfg.HTTPCookieStorage = nil;
 		cfg.URLCredentialStorage = nil;
 		cfg.URLCache = nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 		cfg.HTTPShouldUsePipelining = NO;
+#pragma clang diagnostic pop
 		cfg.HTTPMaximumConnectionsPerHost = 4;
 		delegate = [[RWDDNoRedirectDelegate alloc] init];
 		session = [NSURLSession sessionWithConfiguration:cfg delegate:delegate delegateQueue:nil];
