@@ -1,0 +1,107 @@
+--- a/src/inject/inject_posterboard.c
++++ b/src/inject/inject_posterboard.c
+@@ -348,16 +348,84 @@
+ 
+ static int s_wallpaper_suspended = 0;
+ #define MAX_DISPLAY_LINKS 16
++#define MERCURY_MAX_FPS 30
+ static id s_display_links[MAX_DISPLAY_LINKS];
+ static int s_num_display_links = 0;
+ static pthread_mutex_t s_link_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
++typedef struct {
++    float minimum;
++    float maximum;
++    float preferred;
++} mercury_frame_rate_range;
++
+ static void (*orig_add_to_run_loop)(id, SEL, id, id);
+ static void (*orig_display_link_invalidate)(id, SEL);
++static void (*orig_display_link_set_fps)(id, SEL, long);
++static void (*orig_display_link_set_range)(id, SEL, mercury_frame_rate_range);
++
++static long
++mercury_max_fps(void)
++{
++    static int loaded;
++    static long cap = MERCURY_MAX_FPS;
++    if (!loaded) {
++        const char *env = getenv("ANNIBALE_MERCURY_MAX_FPS");
++        if (env && env[0] != '\0') {
++            long v = strtol(env, NULL, 10);
++            cap = v > 0 ? v : 0;
++        }
++        loaded = 1;
++    }
++    return cap;
++}
++
++static void
++mercury_display_link_set_fps(id self, SEL cmd, long fps)
++{
++    long cap = mercury_max_fps();
++    if (cap > 0 && (fps == 0 || fps > cap)) {
++        fps = cap;
++    }
++    orig_display_link_set_fps(self, cmd, fps);
++}
++
++static void
++mercury_display_link_set_range(id self, SEL cmd, mercury_frame_rate_range range)
++{
++    long cap = mercury_max_fps();
++    if (cap > 0) {
++        float fcap = (float)cap;
++        if (range.maximum <= 0.0f || range.maximum > fcap) range.maximum = fcap;
++        if (range.preferred <= 0.0f || range.preferred > fcap) range.preferred = fcap;
++        if (range.minimum > range.maximum) range.minimum = range.maximum;
++    }
++    orig_display_link_set_range(self, cmd, range);
++}
++
++static void
++mercury_apply_fps_cap(id link)
++{
++    static int logged;
++    long cap = mercury_max_fps();
++    if (!link || cap <= 0) return;
++    if (orig_display_link_set_range) {
++        float fcap = (float)cap;
++        mercury_frame_rate_range range = { fcap < 15.0f ? fcap : 15.0f, fcap, fcap };
++        orig_display_link_set_range(link, sel_registerName("setPreferredFrameRateRange:"), range);
++    } else if (orig_display_link_set_fps) {
++        orig_display_link_set_fps(link, sel_registerName("setPreferredFramesPerSecond:"), cap);
++    }
++    if (!logged) {
++        logged = 1;
++        fprintf(stderr, "pb26: mercury poster display link capped at %ld Hz\n", cap);
++    }
++}
+ 
+ static void
+ mercury_display_link_add_to_run_loop(id self, SEL cmd, id runloop, id mode)
+ {
++    mercury_apply_fps_cap(self);
+     pthread_mutex_lock(&s_link_mutex);
+     int found = 0;
+     for (int i = 0; i < s_num_display_links; i++) {
+@@ -441,6 +509,19 @@
+                 orig_display_link_invalidate = (void (*)(id, SEL))method_getImplementation(m_inv);
+                 method_setImplementation(m_inv, (IMP)mercury_display_link_invalidate);
+             }
++            Method m_fps = class_getInstanceMethod(dl_cls, sel_registerName("setPreferredFramesPerSecond:"));
++            const char *fps_enc = m_fps ? method_getTypeEncoding(m_fps) : NULL;
++            if (fps_enc && !strcmp(fps_enc, "v24@0:8q16")) {
++                orig_display_link_set_fps = (void (*)(id, SEL, long))method_getImplementation(m_fps);
++                method_setImplementation(m_fps, (IMP)mercury_display_link_set_fps);
++            }
++            Method m_range = class_getInstanceMethod(dl_cls, sel_registerName("setPreferredFrameRateRange:"));
++            const char *range_enc = m_range ? method_getTypeEncoding(m_range) : NULL;
++            if (range_enc && !strcmp(range_enc, "v28@0:8{CAFrameRateRange=fff}16")) {
++                orig_display_link_set_range = (void (*)(id, SEL, mercury_frame_rate_range))
++                    method_getImplementation(m_range);
++                method_setImplementation(m_range, (IMP)mercury_display_link_set_range);
++            }
+             s_mercury_hooks_mask |= PB_HOOK_DISPLAYLINK;
+         }
+     }

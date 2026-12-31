@@ -94,6 +94,8 @@ jobs:
           git -c user.name="warsaw-ci" -c user.email="warsaw-ci@local" \
             am "$GITHUB_WORKSPACE/patches/xnu-kernel-warsaw.patch"
           git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-hud.patch"
+          git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-direct-overlay.patch"
+          git apply "$GITHUB_WORKSPACE/patches/warsaw-preempt.patch"
           git log --oneline -n 5
 
       - name: Build xnuloader (loader-phone.efi + loader-payload.bin)

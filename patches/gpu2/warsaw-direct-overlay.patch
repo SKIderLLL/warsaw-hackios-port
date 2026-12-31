@@ -1,0 +1,643 @@
+--- a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
++++ b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+@@ -374,8 +374,29 @@
+ 
+ #include "AnnibaleGPUWait.inc"
+ 
++void
++MiniIOSurfaceSyncCpu(MiniIOSurface * surface)
++{
++	bool syncCache = false;
++
++	if (gGPULock == NULL || surface == NULL) {
++		return;
++	}
++	IOLockLock(gGPULock);
++	if (surface->drawn != 0 && surface->cpuSyncedFence != surface->drawn) {
++		surface->cpuSyncedFence = surface->drawn;
++		syncCache = !gGPUCoherent && surface->client == NULL && surface->kbase != NULL &&
++		    surface->info.allocSize != 0;
++	}
++	IOLockUnlock(gGPULock);
++	if (syncCache) {
++		/* Clean/invalidate stale CPU cache lines before CPU reads GPU-rendered DRAM pixels. */
++		annibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
++	}
++}
++
+ bool
+-MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
++MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool syncForCpu)
+ {
+ 	uint32_t fence = surface->drawn;
+ 	bool done = true;
+@@ -384,7 +405,7 @@
+ 	if (gGPULock != NULL) {
+ 		IOLockLock(gGPULock);
+ 		done = !gGPUReported && (fence == 0 || (annibale_gpu_ready() && gpuWait(fence, milliseconds)));
+-		if (done && fence != 0 && surface->cpuSyncedFence != fence) {
++		if (done && syncForCpu && fence != 0 && surface->cpuSyncedFence != fence) {
+ 			surface->cpuSyncedFence = fence;
+ 			syncCache = !gGPUCoherent && surface->client == NULL && surface->kbase != NULL &&
+ 			    surface->info.allocSize != 0;
+--- a/xnu/files/iokit/Kernel/MiniIOSurface.h
++++ b/xnu/files/iokit/Kernel/MiniIOSurface.h
+@@ -140,7 +140,8 @@
+ /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
+ void            MiniIOSurfaceClearKept(void);
+ /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (AnnibaleGPU.cpp). */
+-bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
++bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool syncForCpu = true);
++void            MiniIOSurfaceSyncCpu(MiniIOSurface * surface);
+ /*
+  * True once GPU submissions are closed, by the backend after a fault or by AnnibaleGPU after a
+  * failed wait or unmap: a surface the GPU has not finished by then never will be.
+--- a/xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc
+@@ -194,7 +194,8 @@
+ 	if ((fmt != FLIP_FOURCC_BGRA && !is_l10r) || dst_w0 == 0 || dst_w1 == 0 || dst_h == 0) {
+ 		return false;
+ 	}
+-	if (src_w < dst_w || src_h < dst_h || src_w > dst_w * 4u || src_h > dst_h * 4u) {
++	/* Allow up to 4x upscale as well as 4x downscale (warsaw 1206x2622 -> 1280x2772 is ~1.06x). */
++	if (src_w * 4u < dst_w || src_h * 4u < dst_h || src_w > dst_w * 4u || src_h > dst_h * 4u) {
+ 		return false;
+ 	}
+ 	if (stride < src_w * 4u || (stride & 3u) != 0) {
+@@ -203,11 +204,17 @@
+ 
+ 	uint32_t step_h = (uint32_t) (((uint64_t) src_w << FLIP_QSEED3_PHASE_SHIFT) / dst_w);
+ 	uint32_t step_v = (uint32_t) (((uint64_t) src_h << FLIP_QSEED3_PHASE_SHIFT) / dst_h);
+-	int64_t init_x0 = (int64_t) (step_h - FLIP_QSEED3_PHASE_UNIT) / 2;
+-	int64_t init_y = (int64_t) (step_v - FLIP_QSEED3_PHASE_UNIT) / 2;
++	/* Cast operands BEFORE subtraction: upscaling has step < UNIT (must stay negative, not wrap u32). */
++	int64_t init_x0 = ((int64_t) step_h - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
++	int64_t init_y = ((int64_t) step_v - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
+ 	int64_t seam_pos = init_x0 + (int64_t) dst_w0 * (int64_t) step_h;
+ 	uint32_t split_x = (uint32_t) (seam_pos >> FLIP_QSEED3_PHASE_SHIFT);
+ 	int64_t init_x1 = seam_pos - ((int64_t) split_x << FLIP_QSEED3_PHASE_SHIFT);
++	/* Keep init_x1 in [-0.5, +0.5) so 21-bit signed PHASE_INIT never wraps across +0.5. */
++	if (init_x1 >= (int64_t) (FLIP_QSEED3_PHASE_UNIT / 2) && split_x + 1u < src_w) {
++		split_x++;
++		init_x1 -= (int64_t) FLIP_QSEED3_PHASE_UNIT;
++	}
+ 
+ 	if (split_x == 0 || split_x >= src_w) {
+ 		return false;
+--- a/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc
+@@ -28,6 +28,13 @@
+ #define FBD_IOVA_SLOT           0x1000000u      /* 16 MB, a frame of 1206x2622 BGRA and its state page */
+ #define FBD_IOVA_SLOTS          64u
+ #define FBD_IOVA_ISLAND         0x7fe00000u     /* ... and the island overlay's own bitmap below them */
++#define FBD_IOVA_OVERLAY_0      0x7fe40000u     /* dma0+dma1 HUD ping-pong (same l2 as island) */
++#define FBD_IOVA_OVERLAY_1      0x7ff00000u
++#define FBD_OVERLAY_SLOT_MAX    (0x60000u)
++#define FBD_OVERLAY_PIPE_0      4u              /* flipPipe[4] = dma0 */
++#define FBD_OVERLAY_PIPE_1      5u              /* flipPipe[5] = dma1 */
++#define FBD_CTL_FETCH_DMA(n)    (1u << (n))     /* dpu_hw_ctl.c fetch_tbl: SSPP_DMA0..5 = bits 0..5 */
++#define FBD_SEL_DMA_ONLY(n)     (0xc000u | (uint32_t)(n)) /* pipe_type=0 (DMA), rect1=none (0xc0) */
+ #define FBD_MAPS                4u              /* surfaces mapped at once: the window server rotates three */
+ #define FBD_MAP_IDLE_NS         (1000ull * NSEC_PER_MSEC)       /* one unused this long is unmapped */
+ #define FBD_ADDR_ALIGN          0x100u          /* what an SSPP source address is required to be here */
+@@ -36,6 +43,12 @@
+ #define FBD_MIRROR_ROWS         64u
+ #define FBD_ISLAND_PIPES        2u              /* vig2 left of the panel's seam, vig3 right of it */
+ #define FBD_ISLAND_STAGE_MAX    10u
++
++#ifndef FB_DIRECT_HOST_TEST
++static TUNABLE(uint32_t, gFbDirectOverlay, "fb_direct_overlay", 1);
++#else
++static uint32_t gFbDirectOverlay = 0;
++#endif
+ 
+ /* Layer mixer stage registers are MiniFramebufferDim.inc's (DPU 12.0, dpu_hw_lm.c). */
+ #define FBD_BLEND_PREMUL        0x600u          /* FG alpha from the stage's constant, BG scaled by 1 - FG pixel alpha */
+@@ -79,6 +92,15 @@
+ 	uint32_t        islandStage[DIM_LMS], islandMixers;
+ 	uint32_t        islandSavedSel[DIM_LMS], islandSavedOp[DIM_LMS], islandSavedAlpha[DIM_LMS];
+ 	uint32_t        savedFetchActive, savedPipeActive;
++	/* Portrait 440x150 HUD split across dma0 (top 75 rows) + dma1 (bottom 75 rows) on lm1 stages 7/8. */
++	bool            overlayActive, overlayFailed, overlayMapped;
++	IOBufferMemoryDescriptor * overlayMemory[2];
++	uint8_t *       overlayBits[2];
++	uint32_t        overlayIova[2];
++	uint32_t        overlayBytes, overlayW, overlayH, overlayH0, overlayStride;
++	uint32_t        overlayX0, overlayY0, overlayLmIdx, overlayFlush;
++	uint32_t        overlayStage[2], overlaySavedSel[2], overlaySavedOp[2], overlaySavedAlpha[2];
++	unsigned        overlaySlot;
+ } fbd;
+ 
+ static bool
+@@ -487,6 +509,297 @@
+ 	return true;
+ }
+ 
++
++/* * * * portrait HUD split across dma0 (top 75 rows) + dma1 (bottom 75 rows) * * * */
++
++static void
++fbd_overlay_free(void)
++{
++	for (unsigned i = 0; i < 2; i++) {
++		if (fbd.overlayBits[i] != NULL) {
++			fbs_unmap(fbd.overlayIova[i], fbd.overlayBytes);
++			fbd.overlayBits[i] = NULL;
++		}
++		OSSafeReleaseNULL(fbd.overlayMemory[i]);
++	}
++	fbs_tlb();
++	fbd.overlayMapped = false;
++	fbd.overlayActive = false;
++	fbd.overlayW = fbd.overlayH = fbd.overlayH0 = fbd.overlayStride = 0;
++}
++
++static void
++fbd_overlay_pipe_cfg(unsigned pipe, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
++    uint32_t stride, uint32_t iova, uint32_t boot_format, uint32_t boot_unpack, uint32_t boot_op)
++{
++	uint32_t b = FLIP_MDP + flipPipe[pipe].base;
++	uint32_t size = (h << 16) | w;
++
++	for (unsigned i = 0; i < sizeof(fbdFetchRegs) / sizeof(fbdFetchRegs[0]); i++) {
++		flip_wr(b + fbdFetchRegs[i], flip_rd(FLIP_MDP + flipPipe[0].base + fbdFetchRegs[i]));
++	}
++	flip_wr(b + FLIP_SSPP_SRC_SIZE, size);
++	flip_wr(b + FLIP_SSPP_SRC_XY, 0);
++	flip_wr(b + FLIP_SSPP_OUT_SIZE, size);
++	flip_wr(b + FLIP_SSPP_OUT_XY, (y0 << 16) | x0);
++	flip_wr(b + FLIP_SSPP_YSTRIDE0, stride);
++	flip_wr(b + FLIP_SSPP_SRC_FORMAT, boot_format);
++	flip_wr(b + FLIP_SSPP_SRC_UNPACK_PATTERN, boot_unpack);
++	flip_wr(b + FLIP_SSPP_OP_MODE, boot_op);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_LR, 0);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_TB, 0);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ, size);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_LR, 0);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_TB, 0);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ, size);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_LR, 0);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_TB, 0);
++	flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ, size);
++	flip_wr(b + FLIP_SSPP_SRC0_ADDR, iova);
++}
++
++static void
++fbd_overlay_unstage(bool may_sleep = true)
++{
++	if (!fbd.overlayActive) {
++		return;
++	}
++	uint32_t c = FLIP_CTL(flip.ctl);
++	uint32_t dma_bits = FBD_CTL_FETCH_DMA(0) | FBD_CTL_FETCH_DMA(1);
++	flip_taken(40000, may_sleep);
++	for (unsigned i = 0; i < 2; i++) {
++		flip_wr(fbd.overlayStage[i] + DIM_STAGE_SRC_SEL, fbd.overlaySavedSel[i]);
++		flip_wr(fbd.overlayStage[i] + DIM_STAGE_OP, fbd.overlaySavedOp[i]);
++		flip_wr(fbd.overlayStage[i] + DIM_STAGE_CONST_ALPHA, fbd.overlaySavedAlpha[i]);
++		uint32_t b = FLIP_MDP + flipPipe[FBD_OVERLAY_PIPE_0 + i].base;
++		flip_wr(b + FLIP_SSPP_SRC0_ADDR, 0);
++		flip_wr(b + FLIP_SSPP_SRC_SIZE, 0);
++		flip_wr(b + FLIP_SSPP_OUT_SIZE, 0);
++	}
++	flip_wr(c + FLIP_CTL_FETCH_ACTIVE, flip_rd(c + FLIP_CTL_FETCH_ACTIVE) & ~dma_bits);
++	uint32_t pa = flip_rd(c + FBD_CTL_PIPE_ACTIVE);
++	if (pa != 0) {
++		flip_wr(c + FBD_CTL_PIPE_ACTIVE, pa & ~dma_bits);
++	}
++	flip_wr(c + FLIP_CTL_FLUSH, fbd.overlayFlush);
++	flip_taken(40000, may_sleep);
++	fbd.overlayActive = false;
++}
++
++static void
++fbd_overlay_hide(void)
++{
++	if (fbd.overlayActive) {
++		fbd_overlay_unstage(true);
++	}
++}
++
++static bool
++fbd_overlay_ensure_buffers(uint32_t stride, uint32_t h)
++{
++	uint32_t bytes = (uint32_t) round_page_64((uint64_t) stride * h);
++	if (fbd.overlayMapped && fbd.overlayBytes == bytes) {
++		return true;
++	}
++	if (fbd.overlayMapped) {
++		fbd_overlay_unstage(true);
++		fbd_overlay_free();
++	}
++	if (bytes == 0 || bytes > FBD_OVERLAY_SLOT_MAX) {
++		fbd.overlayFailed = true;
++		return false;
++	}
++	fbd.overlayIova[0] = FBD_IOVA_OVERLAY_0;
++	fbd.overlayIova[1] = FBD_IOVA_OVERLAY_1;
++	fbd.overlayBytes = bytes;
++	for (unsigned i = 0; i < 2; i++) {
++		fbd.overlayMemory[i] = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, PAGE_SIZE);
++		if (fbd.overlayMemory[i] == NULL) {
++			fbd_overlay_free();
++			fbd.overlayFailed = true;
++			return false;
++		}
++		fbd.overlayBits[i] = (uint8_t *) fbd.overlayMemory[i]->getBytesNoCopy();
++		if (fbd.overlayBits[i] == NULL) {
++			fbd_overlay_free();
++			fbd.overlayFailed = true;
++			return false;
++		}
++		bzero(fbd.overlayBits[i], bytes);
++		fbs_clean(fbd.overlayBits[i], bytes);
++		if (!fbs_map(fbd.overlayIova[i], fbd.overlayMemory[i]->getPhysicalSegment(0, NULL), bytes, true)) {
++			fbd_overlay_free();
++			fbd.overlayFailed = true;
++			return false;
++		}
++	}
++	if (!fbs_tlb()) {
++		fbd_overlay_free();
++		fbd.overlayFailed = true;
++		return false;
++	}
++	fbd.overlayMapped = true;
++	fbd.overlaySlot = 0;
++	return true;
++}
++
++static bool
++fbd_overlay_present(const uint32_t * pixels, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h)
++{
++	if (gFbDirectOverlay == 0 || fbd.overlayFailed || !fbd.ready || pixels == NULL || w == 0 || h < 2) {
++		return false;
++	}
++	uint32_t seam = dpuScale.dst_w[0];
++	uint32_t panel_w = dpuScale.dst_w[0] + dpuScale.dst_w[1];
++	uint32_t panel_h = dpuScale.dst_h;
++	if (x0 < seam || x0 + w > panel_w || y0 + h > panel_h) {
++		return false;
++	}
++	/* Align stride to 256 bytes so dma1's bottom-half base address (h0 * stride) is 256-byte aligned. */
++	uint32_t stride = (w * 4u + 255u) & ~255u;
++	uint32_t h0 = h / 2u;
++	uint32_t h1 = h - h0;
++	if (h0 > 114u || h1 > 114u) {
++		return false;
++	}
++	if (!fbd_overlay_ensure_buffers(stride, h)) {
++		IOLog("MiniIOMobileFramebuffer: direct: failed to allocate/map dma0+dma1 HUD buffers\n");
++		return false;
++	}
++
++	unsigned next = fbd.overlayActive ? (fbd.overlaySlot ^ 1u) : 0u;
++	for (uint32_t row = 0; row < h; row++) {
++		memcpy(fbd.overlayBits[next] + (size_t) row * stride, pixels + (size_t) row * w, (size_t) w * 4u);
++	}
++	fbs_clean(fbd.overlayBits[next], (size_t) h * stride);
++
++	uint32_t b0 = FLIP_MDP + flipPipe[FBD_OVERLAY_PIPE_0].base;
++	uint32_t b1 = FLIP_MDP + flipPipe[FBD_OVERLAY_PIPE_1].base;
++	uint32_t iova0 = fbd.overlayIova[next];
++	uint32_t iova1 = iova0 + h0 * stride;
++
++	if (fbd.overlayActive && fbd.overlayX0 == x0 && fbd.overlayY0 == y0 &&
++	    fbd.overlayW == w && fbd.overlayH == h && fbd.overlayStride == stride) {
++		flip_wr(b0 + FLIP_SSPP_SRC0_ADDR, iova0);
++		flip_wr(b1 + FLIP_SSPP_SRC0_ADDR, iova1);
++		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH,
++		    flipPipe[FBD_OVERLAY_PIPE_0].flush | flipPipe[FBD_OVERLAY_PIPE_1].flush | FLIP_CTL_FLUSH_CTL);
++		fbd.overlaySlot = next;
++		return true;
++	}
++
++	if (fbd.overlayActive) {
++		fbd_overlay_unstage(true);
++	}
++	if (flip_rd(b0 + FLIP_SSPP_SRC_SIZE) != 0 || flip_rd(b0 + FLIP_SSPP_SRC0_ADDR) != 0 ||
++	    flip_rd(b1 + FLIP_SSPP_SRC_SIZE) != 0 || flip_rd(b1 + FLIP_SSPP_SRC0_ADDR) != 0) {
++		fbd.overlayFailed = true;
++		IOLog("MiniIOMobileFramebuffer: direct: dma0/dma1 busy: HUD stays on CPU path\n");
++		return false;
++	}
++
++	uint32_t lm_idx = 1u;
++	uint32_t m = FLIP_LM(lm_idx);
++	uint32_t highest = 0;
++	bool found_any = false;
++	for (unsigned s = 0; s < DIM_LM_STAGES; s++) {
++		if (dim_has_pipe(flip_rd(m + DIM_LM_STAGE(s) + DIM_STAGE_SRC_SEL))) {
++			highest = s;
++			found_any = true;
++		}
++	}
++	if (!found_any || highest + 2u >= DIM_LM_STAGES) {
++		fbd.overlayFailed = true;
++		IOLog("MiniIOMobileFramebuffer: direct: no free stages on lm1 for dma0+dma1 HUD\n");
++		return false;
++	}
++
++	uint32_t c = FLIP_CTL(flip.ctl);
++	uint32_t dma_bits = FBD_CTL_FETCH_DMA(0) | FBD_CTL_FETCH_DMA(1);
++	fbd.overlayLmIdx = lm_idx;
++	fbd.overlayX0 = x0;
++	fbd.overlayY0 = y0;
++	fbd.overlayW = w;
++	fbd.overlayH = h;
++	fbd.overlayH0 = h0;
++	fbd.overlayStride = stride;
++	fbd.overlayFlush = flipPipe[FBD_OVERLAY_PIPE_0].flush | flipPipe[FBD_OVERLAY_PIPE_1].flush |
++	    dimFlush[lm_idx] | FLIP_CTL_FLUSH_CTL;
++
++	for (unsigned i = 0; i < 2; i++) {
++		fbd.overlayStage[i] = m + DIM_LM_STAGE(highest + 1u + i);
++		fbd.overlaySavedSel[i] = flip_rd(fbd.overlayStage[i] + DIM_STAGE_SRC_SEL);
++		fbd.overlaySavedOp[i] = flip_rd(fbd.overlayStage[i] + DIM_STAGE_OP);
++		fbd.overlaySavedAlpha[i] = flip_rd(fbd.overlayStage[i] + DIM_STAGE_CONST_ALPHA);
++	}
++
++	uint32_t boot_format = dpuScale.boot[0].src_format;
++	uint32_t boot_unpack = dpuScale.boot[0].unpack_pattern;
++	uint32_t boot_op = dpuScale.boot[0].op_mode;
++	fbd_overlay_pipe_cfg(FBD_OVERLAY_PIPE_0, x0, y0, w, h0, stride, iova0, boot_format, boot_unpack, boot_op);
++	fbd_overlay_pipe_cfg(FBD_OVERLAY_PIPE_1, x0, y0 + h0, w, h1, stride, iova1, boot_format, boot_unpack, boot_op);
++	for (unsigned i = 0; i < 2; i++) {
++		flip_wr(fbd.overlayStage[i] + DIM_STAGE_CONST_ALPHA, FBD_BLEND_ALPHA_FULL);
++		flip_wr(fbd.overlayStage[i] + DIM_STAGE_OP, FBD_BLEND_PREMUL);
++		flip_wr(fbd.overlayStage[i] + DIM_STAGE_SRC_SEL, FBD_SEL_DMA_ONLY(i));
++	}
++	flip_wr(c + FLIP_CTL_FETCH_ACTIVE, flip_rd(c + FLIP_CTL_FETCH_ACTIVE) | dma_bits);
++	uint32_t pa = flip_rd(c + FBD_CTL_PIPE_ACTIVE);
++	if (pa != 0) {
++		flip_wr(c + FBD_CTL_PIPE_ACTIVE, pa | dma_bits);
++	}
++	flip_wr(c + FLIP_CTL_FLUSH, fbd.overlayFlush);
++	bool ok = flip_taken(50000, true);
++	uint64_t fault_at = 0;
++	uint32_t fsr = fbs_fault(&fault_at);
++	fbd.overlaySlot = next;
++	fbd.overlayActive = ok;
++	if (!ok) {
++		fbd.overlayActive = true;
++		fbd_overlay_unstage(true);
++		fbd.overlayFailed = true;
++		return false;
++	}
++	IOLog("MiniIOMobileFramebuffer: direct: HUD is dma0+dma1 split overlay: %ux%u (%u+%u) at %u,%u (lm1 stages %u/%u, stride %u, flush %#x, fsr %#x)\n",
++	    w, h, h0, h1, x0, y0, highest + 1u, highest + 2u, stride, fbd.overlayFlush, fsr);
++	return true;
++}
++
++static bool
++fbd_overlay_needs_layout(uint32_t x0, uint32_t y0, uint32_t w, uint32_t h)
++{
++	return !fbd.overlayActive || fbd.overlayX0 != x0 || fbd.overlayY0 != y0 ||
++	    fbd.overlayW != w || fbd.overlayH != h;
++}
++
++static void
++fbd_dump_stall(uint32_t swap_id)
++{
++	static uint32_t dumped;
++	if (dumped >= 2) {
++		return;
++	}
++	dumped++;
++	uint64_t fault_at = 0;
++	uint32_t fsr = fbd.ready ? fbs_fault(&fault_at) : 0;
++	uint32_t c = FLIP_CTL(flip.ctl);
++	uint32_t i1 = FLIP_INTF(flip.intf);
++	IOLog("MiniIOMobileFramebuffer: direct: stall swap=%u pending=%u fsr=%#x@%#llx flush=%#x top=%#x fetch=%#x pipe_act=%#x intf_frames=%u mdp=%u tear=%#x\n",
++	    swap_id, flip.pending_swap, fsr, (unsigned long long) fault_at,
++	    flip_rd(c + FLIP_CTL_FLUSH), flip_rd(c + FLIP_CTL_TOP),
++	    flip_rd(c + FLIP_CTL_FETCH_ACTIVE), flip_rd(c + FBD_CTL_PIPE_ACTIVE),
++	    flip_rd(i1 + FLIP_INTF_FRAME_COUNT), flip_rd(i1 + FLIP_INTF_MDP_FRAMES),
++	    flip_rd(i1 + FLIP_INTF_TEAR_COUNT));
++	for (unsigned p = 0; p < 6; p++) {
++		uint32_t bp = FLIP_MDP + flipPipe[p].base;
++		IOLog("MiniIOMobileFramebuffer: direct:   %s src=%08x out=%08x oxy=%08x addr=%08x stride=%u\n",
++		    flipPipe[p].name, flip_rd(bp + FLIP_SSPP_SRC_SIZE),
++		    flip_rd(bp + FLIP_SSPP_OUT_SIZE), flip_rd(bp + FLIP_SSPP_OUT_XY),
++		    flip_rd(bp + FLIP_SSPP_SRC0_ADDR), flip_rd(bp + FLIP_SSPP_YSTRIDE0));
++	}
++}
++
+ /* * * * bringing it up and putting frames on the panel * * * */
+ 
+ /*
+@@ -584,6 +897,9 @@
+ static void
+ fbd_leave(void)
+ {
++	if (fbd.overlayActive) {
++		fbd_overlay_hide();
++	}
+ 	if (fbd.liveBase == 0) {
+ 		return;
+ 	}
+@@ -734,6 +1050,9 @@
+ 		}
+ 		drawn = true;
+ 	}
++	if (fbd.overlayActive) {
++		fbd_overlay_unstage(false);
++	}
+ 	if (fbd.island) {
+ 		fbd_island_unstage();
+ 	}
+--- a/xnu/files/iokit/Kernel/MiniFramebufferOverlay.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferOverlay.inc
+@@ -436,11 +436,57 @@
+ 	fOverlay.drawn[target] = true;
+ }
+ 
++
++bool
++IOMobileFramebuffer::overlayUpdateDirect(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began)
++{
++	struct fb_overlay_render_input input;
++	struct fb_overlay_layout layout;
++	uint64_t now;
++
++	if (!fOverlay.enabled) {
++		fbd_overlay_hide();
++		return true;
++	}
++	if (!fOverlay.prepared) {
++		return false;
++	}
++	now = mach_absolute_time();
++	fb_overlay_note_work(&fOverlay, swap_id, began, ready, copy_began, now,
++	    1000000u / refreshHz(), true);
++	overlaySample(now);
++	/* Use the hardware island box once fbd_island_stage() empties fIsland so layout.y0 stays stable at 174. */
++	uint32_t island_bottom = fbd.island ? (uint32_t)(fbd.islandY0 + fbd.islandH) :
++	    (fIsland.h != 0 ? (uint32_t)(fIsland.y0 + fIsland.h) : 0);
++	layout = fb_overlay_layout_for(fPanelWidth, fPanelHeight, island_bottom,
++	    fb_overlay_effective_orientation(&fOverlay, now));
++	if (layout.rotation != FB_OVERLAY_ROTATE_NONE) {
++		/* Landscape HUD uses the CPU fallback path; portrait uses dma0+dma1 split overlay. */
++		return false;
++	}
++	fOverlay.layout = layout;
++	if (fOverlay.rendered == fOverlay.generation &&
++	    !fbd_overlay_needs_layout(layout.x0, layout.y0, layout.width, layout.height)) {
++		return true;
++	}
++	if (fOverlay.rendered != fOverlay.generation) {
++		fb_overlay_make_input(this, &input);
++		fb_overlay_render(fOverlay.pixels, FB_OVERLAY_WIDTH, FB_OVERLAY_HEIGHT, &input);
++		fOverlay.rendered = fOverlay.generation;
++	}
++	if (!fbd_overlay_present(fOverlay.pixels, layout.x0, layout.y0, layout.width, layout.height)) {
++		fOverlay.valid[0] = fOverlay.valid[1] = false;
++		return false;
++	}
++	return true;
++}
++
+ /* Called with fLock held. */
+ void
+ IOMobileFramebuffer::overlaySetEnabled(bool enabled)
+ {
+ 	if (enabled && !fb_overlay_allocate(this)) {
++		fbd_overlay_hide();
+ 		__atomic_store_n(&fOverlay.enabled, false, __ATOMIC_RELEASE);
+ 		return;
+ 	}
+@@ -450,9 +496,11 @@
+ 	__atomic_store_n(&fOverlay.enabled, enabled, __ATOMIC_RELEASE);
+ 	if (enabled) {
+ 		fOverlay.restore[0] = fOverlay.restore[1] = false;
++		fOverlay.rendered = fOverlay.generation - 1;
+ 		fOverlay.valid[0] = fOverlay.valid[1] = false;
+ 		fOverlay.generation++;
+ 	} else {
++		fbd_overlay_hide();
+ 		unsigned shown = flip.ready ? (unsigned)flip.shown : 0;
+ 		uint8_t *shown_base = flip.ready ? flip.va[shown] : fBase;
+ 
+--- a/xnu/files/iokit/Kernel/MiniFramebufferPacing.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferPacing.inc
+@@ -71,7 +71,7 @@
+  * meanwhile, and its surface be the one the window server waits for: that is looked for as well.
+  */
+ bool
+-IOMobileFramebuffer::waitDrawn(MiniIOSurface * surface)
++IOMobileFramebuffer::waitDrawn(MiniIOSurface * surface, bool syncForCpu)
+ {
+ 	uint64_t began = mach_absolute_time(), now = began, look, limit, ns;
+ 
+@@ -79,7 +79,7 @@
+ 	while (flip.pending && now - began < limit) {
+ 		look = flip_look_again();
+ 		absolutetime_to_nanoseconds(look > now ? look - now : 0, &ns);
+-		if (MiniIOSurfaceDrawn(surface, ns / NSEC_PER_MSEC + 1)) {
++		if (MiniIOSurfaceDrawn(surface, ns / NSEC_PER_MSEC + 1, syncForCpu)) {
+ 			return true;
+ 		}
+ 		if (MiniIOSurfaceGPUStopped()) {
+@@ -88,23 +88,29 @@
+ 		flipWatchdog();
+ 		now = mach_absolute_time();
+ 	}
+-	return MiniIOSurfaceDrawn(surface, SWAP_GPU_MS);
++	return MiniIOSurfaceDrawn(surface, SWAP_GPU_MS, syncForCpu);
+ }
+ 
+ /* fb_direct: the panel reads the swap's surface where it lies, and no processor touches a pixel of it. */
+ bool
+-IOMobileFramebuffer::showDirect(const uint8_t * swap, MiniIOSurface ** surfaces)
++IOMobileFramebuffer::showDirect(const uint8_t * swap, MiniIOSurface ** surfaces,
++    uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began)
+ {
+ 	int32_t src[4], dst[4];
+-
+-	if (gFbDirect == 0 || !fSingleLayer || surfaces[0] == NULL || fOverlay.enabled || fDiff) {
++	bool want_hw_overlay = fOverlay.enabled && gFbDirectOverlay != 0 && !fbd.overlayFailed;
++
++	if (gFbDirect == 0 || !fSingleLayer || surfaces[0] == NULL || (fOverlay.enabled && !want_hw_overlay) || fDiff) {
+ 		fbd_leave();
+ 		return false;
+ 	}
+ 	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+ 	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+-	frameInfoHold(swapWord(swap, SWAP_ID));
+-	if (!fbd_show(surfaces[0], src, dst, fWidth, fHeight, fPanelWidth, fPanelHeight, swapWord(swap, SWAP_ID))) {
++	frameInfoHold(swap_id);
++	if (!fbd_show(surfaces[0], src, dst, fWidth, fHeight, fPanelWidth, fPanelHeight, swap_id)) {
++		return false;
++	}
++	if (fOverlay.enabled && !overlayUpdateDirect(swap_id, began, ready, copy_began)) {
++		fbd_leave();
+ 		return false;
+ 	}
+ 	if (!fGraphics) {
+--- a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -413,6 +413,7 @@
+ 	void overlayNoteSwapBegin(uint32_t swap_id, uint64_t began);
+ 	void overlaySample(uint64_t now);
+ 	void overlayAfterLayers(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began);
++	bool overlayUpdateDirect(uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began);
+ 	void overlaySetEnabled(bool enabled);
+ 	void overlaySetInterfaceOrientation(uint32_t orientation);
+ 
+@@ -427,7 +428,8 @@
+ 	MiniIOSurface * defaultSurface(void);
+ 	void present(const uint8_t * swap);
+ 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+-	bool showDirect(const uint8_t * swap, MiniIOSurface ** surfaces), waitDrawn(MiniIOSurface * surface);
++	bool showDirect(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t swap_id, uint64_t began, uint64_t ready, uint64_t copy_began);
++	bool waitDrawn(MiniIOSurface * surface, bool syncForCpu = true);
+ 	void noteLatch(uint64_t frame_when);
+ 	void flipWatchdog(void);
+ 	static void screenOff(thread_call_param_t self, thread_call_param_t unused);
+@@ -808,6 +810,12 @@
+ 	bool unfinished = false, gpu_up = true;
+ 	uint64_t frame_since = 0;
+ 
++	bool single_layer_hint = swapWord(swap, SWAP_SURFACE(0)) != 0;
++	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
++		single_layer_hint = single_layer_hint && swapWord(swap, SWAP_SURFACE(layer)) == 0;
++	}
++	bool will_direct = gFbDirect != 0 && !fbd.failed && single_layer_hint && surfaces[0] != NULL &&
++	    !fDiff && (!fOverlay.enabled || (gFbDirectOverlay != 0 && !fbd.overlayFailed));
+ 	/* (MiniIOSurfaceDrawn() answers at once when the GPU has stopped: only a working one is waited for) */
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		if (surfaces[layer] != NULL) {
+@@ -816,7 +824,7 @@
+ 				frame_since = surfaces[layer]->drawnSince;
+ 			}
+ 		}
+-		if (surfaces[layer] != NULL && !waitDrawn(surfaces[layer])) {
++		if (surfaces[layer] != NULL && !waitDrawn(surfaces[layer], !will_direct)) {
+ 			gpu_up = unfinished ? gpu_up : !MiniIOSurfaceGPUStopped();
+ 			unfinished = true;
+ 			if (gpu_up) {
+@@ -875,6 +883,7 @@
+ 	IOLockLock(fLock);
+ 	uint8_t * target;
+ 	while ((target = flip_target(fBase)) == NULL) {
++		fbd_dump_stall(swap_id);
+ 		bool refresh_failed = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0;
+ 		IOLockUnlock(fLock);
+ 		IOLockLock(fSwapLock);
+@@ -909,11 +918,14 @@
+ 	noteLatch(copy_began);
+ 	RowTiming row_timing = {};
+ 	source_begin = source_tl ? mach_absolute_time() : 0;
+-	if (showDirect(swap, surfaces)) {
++	if (showDirect(swap, surfaces, swap_id, began, ready, copy_began)) {
+ 		layers = 1;
+ 		recorded = surfaces[0];
+ 		drew_panel = true;
+ 	} else {
++		if (will_direct && surfaces[0] != NULL) {
++			MiniIOSurfaceSyncCpu(surfaces[0]);
++		}
+ 		showLayers(swap, surfaces, set, report, &layers, &recorded, &cleared_black, source_tl ? &row_timing : NULL);
+ 		overlayAfterLayers(swap_id, began, ready, copy_began);
+ 		drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);

@@ -94,32 +94,6 @@ index 8b936fd..721df4a 100644
      if (rc != NM_V2_OK) {
          if (rootInfo.token_id != 0) {
              // P1 #2: Kernel BO_IMPORT+BO_MAP succeeded, registry rejected, and rollback BO_FREE
-@@ -28581,10 +28550,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
-         // `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate`, `finishExternalUpdate`
-         // synchronously drains `_rtSubmitExecutor` before returning to SkyLight / DPU scanout, so
-         // IOSurface-writing mid-frame CBs can also offload safely with zero DPU manifest race.
--        static const BOOL sWsInlineCommit = []() -> BOOL {
--            const char *e = getenv("NM_V2_WS_INLINE_COMMIT");
--            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
--        }();
-+        const BOOL sWsInlineCommit = YES;
-         const BOOL isWs = nm_v2_is_window_server_proc();
-         BOOL wsInExtUpdate = NO;
-         if (isWs && pthread_main_np() != 0 &&
-@@ -28644,12 +28610,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
- }
- - (BOOL)commitAndWaitUntilSubmitted {
-     [self _waitForActiveEncodersBeforeCommit];
--    static const BOOL sWsSyncCaw = []() -> BOOL {
--        const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
--        const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
--        return ((e1 && e1[0] != '\0' && e1[0] != '0') ||
--                (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
--    }();
-+    const BOOL sWsSyncCaw = YES;
-     const BOOL isWs = nm_v2_is_window_server_proc();
-     if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
-         gNmCpuProf.wsCommitAndWait.fetch_add(1u, std::memory_order_relaxed);
 @@ -41858,6 +41819,54 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          (ycbcrFmt != NM_FMT_NONE) &&
          (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
@@ -330,7 +304,7 @@ index 0000000..1ad1a4c
 +    for &(handle, flags) in imports {
 +        bos.push(Bo { flags: flags as u32, handle: handle as u32, presumed: 0 });
 +    }
-+    // All submissions share RB0, so prior same-queue dependencies are ordered by hardware.
++    // Each queue is pinned to a fixed ring buffer; same-queue ordering is handled by hardware.
 +    let result = ioctl(c, 0x46, Submit {
 +        flags: 0x10, nr_bos: bos.len() as u32, nr_cmds: n as u32,
 +        bos: bos.as_ptr() as u64, cmds: cmds.as_ptr() as u64,
@@ -351,9 +325,9 @@ index 0000000..1ad1a4c
 +            flags: params_flags::HOST_IMPORT, max_bo_bytes: 256 << 20,
 +        }),
 +        method::GET_DEVICE_INFO => {
-+            if param(c, 7)? != 1 || param(c, 1)? != 830 {
-+                eprintln!("AnnibaleGPU: need A830 with preemption off");
-+                return Err(Error::InvalidArgument("single ring A830"));
++            if param(c, 1)? != 830 {
++                eprintln!("AnnibaleGPU: need A830");
++                return Err(Error::InvalidArgument("A830 required"));
 +            }
 +            reply!(NativeAdrenoAbiDeviceInfo {
 +                chip_id: param(c, 3)? as u32, gmem_bytes: param(c, 2)? as u32,
