@@ -85,17 +85,27 @@ jobs:
       - name: Clone hackios-xnu-kernel and apply warsaw patch
         run: |
           mkdir -p "$RUNNER_TEMP/work"
-          git clone --depth 1 --branch "${{ inputs.kernel_branch }}" \
-            https://github.com/iola1999/hackios-xnu-kernel.git \
-            "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          if [ "${{ inputs.kernel_branch }}" = v23-bt ]; then
+            git init "$RUNNER_TEMP/work/hackios-xnu-kernel"
+            git -C "$RUNNER_TEMP/work/hackios-xnu-kernel" fetch --depth 1 https://github.com/iola1999/hackios-xnu-kernel.git bcc3590409f0d70a73af24b4cd960c46f1d1ea48
+            git -C "$RUNNER_TEMP/work/hackios-xnu-kernel" checkout FETCH_HEAD
+          else
+            git clone --depth 1 --branch "${{ inputs.kernel_branch }}" \
+              https://github.com/iola1999/hackios-xnu-kernel.git \
+              "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          fi
           cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
           git checkout -B warsaw-port
           # Apply our complete 3-commit patch (4fd323cf, a1027c61, afe6ee4f)
           git -c user.name="warsaw-ci" -c user.email="warsaw-ci@local" \
             am "$GITHUB_WORKSPACE/patches/xnu-kernel-warsaw.patch"
-          git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-hud.patch"
-          git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-direct-overlay.patch"
-          git apply "$GITHUB_WORKSPACE/patches/warsaw-preempt.patch"
+          if [ "${{ inputs.kernel_branch }}" = v23-bt ]; then
+            git apply "$GITHUB_WORKSPACE/patches/warsaw-mag-cal.patch"
+          else
+            git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-hud.patch"
+            git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-direct-overlay.patch"
+            git apply "$GITHUB_WORKSPACE/patches/warsaw-preempt.patch"
+          fi
           git log --oneline -n 5
 
       - name: Build xnuloader (loader-phone.efi + loader-payload.bin)
@@ -202,7 +212,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Publish artifacts to Private GitHub Release (fallback if artifact quota full)
-        if: always()
+        if: always() && inputs.kernel_branch != 'v23-bt'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
