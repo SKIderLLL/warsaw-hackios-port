@@ -6,7 +6,7 @@ on:
       component:
         description: "Build only this warsaw component without IPSW extraction"
         type: choice
-        options: [full, input26-service]
+        options: [full, input26-service, heading]
         default: full
       skip_ipsw_extract:
         description: "Dry-run check only (skip 10.4 GB IPSW download)"
@@ -37,8 +37,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  heading:
+    if: inputs.component == 'heading'
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -Os -fobjc-arc -dynamiclib tools/warsaw-heading.m -framework UIKit -framework Foundation -framework CoreMotion -framework CoreLocation -o warsaw-heading.dylib
+          codesign -f -s - warsaw-heading.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warsaw-heading
+          path: warsaw-heading.dylib
+
   component:
-    if: inputs.component != 'full'
+    if: inputs.component == 'input26-service'
     runs-on: macos-26
     permissions:
       contents: read
