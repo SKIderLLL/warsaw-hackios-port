@@ -1,0 +1,52 @@
+diff --git a/xnu/files/bsd/dev/annibale/annibale_iris_encode.inc b/xnu/files/bsd/dev/annibale/annibale_iris_encode.inc
+index e0c5f12..5a8e39b 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_iris_encode.inc
++++ b/xnu/files/bsd/dev/annibale/annibale_iris_encode.inc
+@@ -38,7 +38,9 @@ iris_start_encoder(struct iris_session *s)
+ 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, raw, crop, sizeof(crop)) ||
+ 	    !pkt_add(&b, HFI_PROP_LINEAR_STRIDE_SCANLINE, 0, HFI_PAYLOAD_64_PACKED, raw, layout, sizeof(layout)) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_STAGE, 0, HFI_PAYLOAD_U32, HFI_PORT_NONE, 1u) ||
++#ifndef WARSAW_PANEL
+ 	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, raw, s->bitrate) ||
++#endif
+ 	    /* With B frames disabled, firmware counts only the P frames between IDRs. */
+ 	    !pkt_add_u32(&b, HFI_PROP_MAX_GOP_FRAMES, 0, HFI_PAYLOAD_U32, raw, s->key_interval - 1u) ||
+ 	    !iris_cmdq_write(&b)) return EIO;
+@@ -51,6 +53,11 @@ iris_start_encoder(struct iris_session *s)
+ 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, bs, crop, sizeof(crop)) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_FRAME_RATE, 0, HFI_PAYLOAD_Q16, bs, s->fps << 16) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_RATE_CONTROL, 0, HFI_PAYLOAD_U32_ENUM, bs, 1u) ||
++#ifdef WARSAW_PANEL
++	    /* Set the initial CBR target on the bitstream port after rate control. */
++	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, bs, s->bitrate) ||
++	    !pkt_add_u32(&b, HFI_PROP_TOTAL_PEAK_BITRATE, 0, HFI_PAYLOAD_U32, bs, s->bitrate) ||
++#endif
+ 	    !pkt_add_u32(&b, HFI_PROP_MAX_B_FRAMES, 0, HFI_PAYLOAD_U32, bs, 0u) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_SEQ_HEADER_MODE, 0, HFI_PAYLOAD_U32_ENUM, bs, 4u) ||
+ 	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, 0, HFI_PAYLOAD_U32, bs, 4u) ||
+@@ -108,7 +115,11 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
+ 	s->bitstream_queued = true;
+ 	s->next_input_idx++;
+ 	if (!iris_queue_buffer_ts(sid, HFI_PORT_RAW, HFI_BUFFER_RAW, index, in->iova,
++#ifdef WARSAW_PANEL
++	    in->size, ybytes + s->uv_stride * s->uv_scanlines, (uint64_t)index * 1000000000u / s->fps, 0)) return EIO;
++#else
+ 	    in->size, ybytes + s->uv_stride * s->uv_scanlines, (uint64_t)index * 1000000u / s->fps, 0)) return EIO;
++#endif
+ 	s->input_queued = true;
+ 	/* Neither DMA region can be reused until both matching returns arrive. */
+ 	for (unsigned i = 0; i < 2000u; i++) {
+diff --git a/xnu/files/bsd/dev/annibale/annibale_iris_private.h b/xnu/files/bsd/dev/annibale/annibale_iris_private.h
+index 42ffecc..4b60a9e 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_iris_private.h
++++ b/xnu/files/bsd/dev/annibale/annibale_iris_private.h
+@@ -242,6 +242,9 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
+ #define HFI_PROP_FRAME_RATE             0x0300010cu
+ #define HFI_PROP_RATE_CONTROL           0x0300012au
+ #define HFI_PROP_TOTAL_BITRATE          0x0300013bu
++#ifdef WARSAW_PANEL
++#define HFI_PROP_TOTAL_PEAK_BITRATE     0x0300017cu
++#endif
+ #define HFI_PROP_REQUEST_SYNC_FRAME     0x03000145u
+ #define HFI_PROP_MAX_GOP_FRAMES         0x03000146u
+ #define HFI_PROP_MAX_B_FRAMES           0x03000147u

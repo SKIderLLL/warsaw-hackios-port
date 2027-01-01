@@ -101,6 +101,7 @@ jobs:
             am "$GITHUB_WORKSPACE/patches/xnu-kernel-warsaw.patch"
           if [ "${{ inputs.kernel_branch }}" = v23-bt ]; then
             git apply "$GITHUB_WORKSPACE/patches/warsaw-mag-cal.patch"
+            git apply "$GITHUB_WORKSPACE/patches/warsaw-iris-rate.patch"
           else
             git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-hud.patch"
             git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-direct-overlay.patch"
