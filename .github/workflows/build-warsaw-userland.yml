@@ -3,6 +3,11 @@ name: Build warsaw iOS 26 Userland & flashboot.apfs (macOS)
 on:
   workflow_dispatch:
     inputs:
+      component:
+        description: "Build only this warsaw component without IPSW extraction"
+        type: choice
+        options: [full, input26-service]
+        default: full
       skip_ipsw_extract:
         description: "Dry-run check only (skip 10.4 GB IPSW download)"
         type: boolean
@@ -32,13 +37,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  component:
+    if: inputs.component != 'full'
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: iola1999/hackios-xnu-userland
+          ref: 4b1cd7da09dfd6555a16e8dd2d64a750ae784297
+          path: hackios-xnu-userland
+      - name: Build Warsaw input service
+        working-directory: hackios-xnu-userland/userland
+        run: |
+          git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-mag.patch"
+          WARSAW_PANEL=1 python3 compile_targets.py --target input26-service
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warsaw-${{ inputs.component }}
+          path: hackios-xnu-userland/userland/obj/input26-service
+          if-no-files-found: error
+
   nativemetal:
-    if: ${{ !inputs.skip_ipsw_extract }}
+    if: ${{ inputs.component == 'full' && !inputs.skip_ipsw_extract }}
     uses: ./.github/workflows/build-warsaw-nativemetal.yml
 
   build-userland:
     needs: nativemetal
-    if: ${{ !cancelled() && (inputs.skip_ipsw_extract || needs.nativemetal.result == 'success') }}
+    if: ${{ !cancelled() && inputs.component == 'full' && (inputs.skip_ipsw_extract || needs.nativemetal.result == 'success') }}
     name: Build iOS 26 Userland on macOS 26 / Xcode 26.6
     runs-on: macos-26
     timeout-minutes: 90
@@ -167,6 +195,8 @@ jobs:
           cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
           mkdir -p "$RUNNER_TEMP/artifacts"
           git -C ../../hackios-xnu-kernel apply "$GITHUB_WORKSPACE/overlays/nativemetal/metal-plugin.patch"
+          git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-mag.patch"
+          export WARSAW_PANEL=1
           git -C .. apply --directory=userland "$GITHUB_WORKSPACE/overlays/nativemetal/sb-metal.patch"
           git -C .. apply --directory=userland "$GITHUB_WORKSPACE/overlays/nativemetal/mercury-fps-cap.patch"
           IOS=../ios26 COMPILE_ONLY=1 SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/userland-build.log"
