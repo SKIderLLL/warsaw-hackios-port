@@ -31,6 +31,87 @@ index 96e98af..ed35a9e 100644
      require(mode_index == (24 if back else 4), 'unverified native receive mode')
      require(len(report['resolutionInfo']) == 1 and len(report['initSettings']) == 1 and
              report['initSettings'][0]['sensorVersion'] == 0, 'unverified sensor version')
+diff --git a/xnu/files/bsd/dev/annibale/annibale_camera.c b/xnu/files/bsd/dev/annibale/annibale_camera.c
+index 0c93bec..d2051c8 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_camera.c
++++ b/xnu/files/bsd/dev/annibale/annibale_camera.c
+@@ -358,7 +358,9 @@ cam_hardware_power_up(void)
+ 	if (tlmm_base != 0) {
+ 		tlmm_config_pin(GPIO_CCI0_M1_SDA, 1, 3, 2, false, false);
+ 		tlmm_config_pin(GPIO_CCI0_M1_SCL, 1, 3, 2, false, false);
++#ifndef WARSAW_PANEL
+ 		tlmm_config_pin(GPIO_WIDE_VANA, 0, 0, 2, true, true);
++#endif
+ 		tlmm_config_pin(GPIO_WIDE_RESET, 0, 0, 2, true, false);
+ 		tlmm_config_pin(GPIO_FRONT_RESET, 0, 0, 2, true, false);
+ 		tlmm_config_pin(GPIO_WIDE_MCLK1, 1, 0, 2, false, false);
+@@ -409,7 +411,9 @@ cam_hardware_power_down(void)
+ 	if (tlmm_base != 0) {
+ 		tlmm_set_out(GPIO_WIDE_RESET, false);
+ 		tlmm_set_out(GPIO_FRONT_RESET, false);
++#ifndef WARSAW_PANEL
+ 		tlmm_set_out(GPIO_WIDE_VANA, false);
++#endif
+ 	}
+ 	cci_ready = false;
+ 	wide_bus_mode = 0;
+@@ -1014,7 +1018,9 @@ annibale_camera_return_quiesce(void)
+ 	if (tlmm_base != 0) {
+ 		tlmm_set_out(GPIO_WIDE_RESET, false);
+ 		tlmm_set_out(GPIO_FRONT_RESET, false);
++#ifndef WARSAW_PANEL
+ 		tlmm_set_out(GPIO_WIDE_VANA, false);
++#endif
+ 	}
+ 	cam_clocks_down();
+ 	cam_is_open = false;
+diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc b/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc
+index 3e1ee19..459e603 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc
++++ b/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc
+@@ -345,9 +345,13 @@ cam_native_sensor_power(bool up)
+ 		}
+ 		case 1:
+ 			if (back) {
++#ifdef WARSAW_PANEL
++				ok = annibale_rpmh_regulator("ldom6", 2800u, power[i].value != 0, ANNIBALE_RPMH_MODE_NONE);
++#else
+ 				tlmm_config_pin(GPIO_WIDE_VANA, 0, 0, 2, true, power[i].value != 0);
+ 				ok = (reg_rd(tlmm_base, GPIO_WIDE_VANA * 0x1000u + 4u) & 2u) ==
+ 				    (power[i].value != 0 ? 2u : 0);
++#endif
+ 			} else {
+ 				ok = annibale_rpmh_regulator("ldom3", 2800u, power[i].value != 0, ANNIBALE_RPMH_MODE_NONE);
+ 			}
+@@ -371,7 +375,11 @@ cam_native_sensor_power(bool up)
+ 				ok = true;
+ 				break;
+ 			}
++#ifdef WARSAW_PANEL
++			ok = annibale_rpmh_regulator("ldob9", 3200u, power[i].value != 0,
++#else
+ 			ok = annibale_rpmh_regulator("ldob8", 3104u, power[i].value != 0,
++#endif
+ 			    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);
+ 			if (ok) {
+ 				cam_vaf_powered = power[i].value != 0;
+diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_hw.inc b/xnu/files/bsd/dev/annibale/annibale_camera_hw.inc
+index 502c95e..a256f23 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_camera_hw.inc
++++ b/xnu/files/bsd/dev/annibale/annibale_camera_hw.inc
+@@ -228,7 +228,12 @@ static const struct cam_vrm_rail cam_vrm_rails[] = {
+ 	{ "ldom5",  1800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l5: front OV20B DOVDD (1.8 V, no mode reg) */
+ 	{ "ldob10", 1800u, ANNIBALE_RPMH_MODE_HPM,  false }, /* pm_humu_l10: rear wide OV50E DOVDD (1.8 V) */
+ 	{ "ldom3",  2800u, ANNIBALE_RPMH_MODE_NONE, false }, /* pm8010m_l3: front OV20B AVDD (2.8 V, no mode reg) */
++#ifdef WARSAW_PANEL
++	{ "ldom6",  2800u, ANNIBALE_RPMH_MODE_NONE, false }, /* OVX8000 AVDD */
++	{ "ldob9",  3200u, ANNIBALE_RPMH_MODE_HPM,  true  }, /* OVX8000 VCM */
++#else
+ 	{ "ldob8",  3104u, ANNIBALE_RPMH_MODE_HPM,  true  }, /* pm_humu_l8: rear wide VCM AF (3.104 V, enabled only by back sensor sequence) */
++#endif
+ };
+ 
+ static inline uint32_t
 diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc b/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc
 index afe761f..88cb3fd 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc
