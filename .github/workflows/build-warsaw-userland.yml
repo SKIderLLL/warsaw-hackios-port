@@ -59,7 +59,7 @@ jobs:
 
   component:
     if: inputs.component == 'input26-service' || inputs.component == 'video'
-    runs-on: macos-26
+    runs-on: ${{ inputs.component == 'video' && 'macos-15' || 'macos-26' }}
     permissions:
       contents: read
     steps:
@@ -82,6 +82,8 @@ jobs:
           git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-mag.patch"
           export WARSAW_PANEL=1
           if [ "${{ inputs.component }}" = video ]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+            xcrun -sdk iphoneos --show-sdk-version
             git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-video.patch"
             python3 compile_targets.py --target libannibale-vt.dylib
             python3 compile_targets.py --target H264H7.videoencoder
