@@ -15,6 +15,7 @@ on:
         options:
           - "loader-only"
           - "loader-and-kernel"
+          - "kernel-only"
       no_wifi:
         description: "Set NO_WIFI=1 to skip ath12k.o (faster smoke test)"
         type: boolean
@@ -75,11 +76,15 @@ jobs:
 
       - name: Install Homebrew build tools
         run: |
-          brew update
-          brew install llvm lld sevenzip make || true
-          python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          if [ "${{ inputs.build_target }}" = kernel-only ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install make
+          else
+            brew update
+            brew install llvm lld sevenzip make || true
+            python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          fi
           # Provide `nproc` shim for xnu Makefile on macOS (avoids installing coreutils)
           mkdir -p "$RUNNER_TEMP/bin"
           printf '#!/bin/sh\nsysctl -n hw.ncpu\n' > "$RUNNER_TEMP/bin/nproc"
@@ -115,6 +120,7 @@ jobs:
           git log --oneline -n 5
 
       - name: Build xnuloader (loader-phone.efi + loader-payload.bin)
+        if: inputs.build_target != 'kernel-only'
         run: |
           cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
           mkdir -p out
@@ -126,7 +132,7 @@ jobs:
           cat out/loader.sha256
 
       - name: Prepare XNU 12377 source & dependencies
-        if: inputs.build_target == 'loader-and-kernel'
+        if: inputs.build_target != 'loader-only'
         run: |
           cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
           mkdir -p out
@@ -138,14 +144,14 @@ jobs:
           fi
 
       - name: Apply v78 zero-VM kernel overlay (/dev/hakios_fp + App Store parity)
-        if: inputs.build_target == 'loader-and-kernel' && inputs.enable_v78_zero_vm
+        if: inputs.build_target != 'loader-only' && inputs.enable_v78_zero_vm
         run: |
           cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
           source xnu26/env-macos.sh
           python3 "$GITHUB_WORKSPACE/overlays/v78-zero-vm/kernel/apply_kernel_v78.py" "$XNU26_SRC" "$PWD" 2>&1 | tee out/v78-kernel-overlay.log
 
       - name: Build XNU 12377 kernel (with WARSAW_PANEL)
-        if: inputs.build_target == 'loader-and-kernel'
+        if: inputs.build_target != 'loader-only'
         env:
           NO_WIFI: ${{ inputs.no_wifi && '1' || '' }}
         run: |
