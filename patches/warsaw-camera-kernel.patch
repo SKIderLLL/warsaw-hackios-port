@@ -66,7 +66,7 @@ index 0c93bec..d2051c8 100644
  	cam_clocks_down();
  	cam_is_open = false;
 diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc b/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc
-index 3e1ee19..459e603 100644
+index 3e1ee19..e28992e 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc
 +++ b/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc
 @@ -345,9 +345,13 @@ cam_native_sensor_power(bool up)
@@ -95,6 +95,23 @@ index 3e1ee19..459e603 100644
  			    power[i].value != 0 ? ANNIBALE_RPMH_MODE_HPM : ANNIBALE_RPMH_MODE_NONE);
  			if (ok) {
  				cam_vaf_powered = power[i].value != 0;
+@@ -550,6 +558,8 @@ cam_native_apply_focus(bool force)
+ 	cam_native_applied_focus = cam_native_focus;
+ }
+ 
++/* Warsaw uses a CHM9600, not the GT9764V register map. */
++#ifndef WARSAW_PANEL
+ /* A GT9764V register of `count` (1 or 2) bytes, most significant first; UINT32_MAX when unread. */
+ static uint32_t
+ cam_native_lens_read(uint8_t reg, uint32_t count)
+@@ -595,6 +605,7 @@ cam_native_lens_up(void)
+ 	    found_control, found_position, control, position, mode, timing);
+ 	cam_native_apply_focus(true);
+ }
++#endif
+ 
+ static void
+ cam_native_lens_down(void)
 diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_hw.inc b/xnu/files/bsd/dev/annibale/annibale_camera_hw.inc
 index 502c95e..a256f23 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_camera_hw.inc
@@ -112,6 +129,20 @@ index 502c95e..a256f23 100644
  };
  
  static inline uint32_t
+diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_native.inc b/xnu/files/bsd/dev/annibale/annibale_camera_native.inc
+index 59b7e5c..7160373 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_camera_native.inc
++++ b/xnu/files/bsd/dev/annibale/annibale_camera_native.inc
+@@ -282,7 +282,9 @@ cam_native_prepare(void)
+ 		return EIO;
+ 	}
+ 	cam_native_eeprom_load();
++#ifndef WARSAW_PANEL
+ 	cam_native_lens_up();
++#endif
+ 	cam_native_initialized = true;
+ 	return 0;
+ }
 diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc b/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc
 index afe761f..88cb3fd 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc
