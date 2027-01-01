@@ -1,5 +1,5 @@
 diff --git a/userland/build.sh b/userland/build.sh
-index 90b0192..49a999f 100755
+index 90b0192..65a15dd 100755
 --- a/userland/build.sh
 +++ b/userland/build.sh
 @@ -115,8 +115,12 @@ case "$BB_LAND_MASK" in
@@ -38,6 +38,17 @@ index 90b0192..49a999f 100755
  
  fwhave= fwnone=
  for d in gpu camera audio; do
+@@ -695,6 +707,10 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
+ 		echo "  ${app##*/} in /Applications ($(du -sm "$app" | cut -f1) MB from ../apps)"
+ 	done
+ 
++	if [ "${WARSAW_PANEL:-}" = 1 ]; then
++		mkdir -p sysroot/System/Library/VideoEncoders
++		install -m 0755 root/lib/VideoEncoders/H264H7.videoencoder sysroot/System/Library/VideoEncoders/
++	fi
+ 	mkdir -p sysroot/System/Library/Audio/Plug-Ins/HAL
+ 	ln -sf /annibale/lib/AnnibaleAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/AnnibaleAudio.driver
+ 
 diff --git a/userland/compile_targets.py b/userland/compile_targets.py
 index 15d2baa..22d8a0c 100755
 --- a/userland/compile_targets.py
