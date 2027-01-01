@@ -1,0 +1,66 @@
+diff --git a/tools/camsensor_profile.py b/tools/camsensor_profile.py
+index 96e98af..ed35a9e 100644
+--- a/tools/camsensor_profile.py
++++ b/tools/camsensor_profile.py
+@@ -1,4 +1,4 @@
+-"""Export checked annibale front mode 4 or back mode 24 as a RWCTAB03 profile.
++"""Export checked annibale or warsaw front mode 4 or back mode 24 as a RWCTAB03 profile.
+ 
+ The input stays a local vendor module. The exporter validates its V5 container,
+ pool references, settings and complete module identity before selecting the mode.
+@@ -12,6 +12,8 @@ from camsensor_v5 import Module, require
+ 
+ FRONT_SOURCE_SHA256 = '378bc647dea4676437c0c72e631f42b357d96ca8cf351c2829c7e80eb2801c72'
+ BACK_SOURCE_SHA256 = '68cd37a479ad2b8a681a1d965ca15005f5875c875b568664c9a9ec63e2033470'
++WARSAW_FRONT_SHA256 = '75768b2c42ce573d7a831f417ade8b43f0fa7767ce7ca0d7f7aac88ed349414c'
++WARSAW_BACK_SHA256 = '86b0a35516afee695f4a776649a612a21890a79a2eceff0f23c38c465083a807'
+ PROFILE_FIELDS = (
+     'bytes', 'sensor', 'mode', 'width', 'height', 'stride', 'bayer',
+     'lane_assign', 'lane_count', 'settle_count', 'virtual_channel', 'data_type',
+@@ -42,9 +44,10 @@ def registers(settings):
+ def export(data, mode_index):
+     module = Module(data)
+     report = module.inspect()
+-    require(report['source_sha256'] in (FRONT_SOURCE_SHA256, BACK_SOURCE_SHA256),
+-            'unverified annibale sensor module')
+-    back = report['source_sha256'] == BACK_SOURCE_SHA256
++    source = report['source_sha256']
++    back = source in (BACK_SOURCE_SHA256, WARSAW_BACK_SHA256)
++    require(back or source in (FRONT_SOURCE_SHA256, WARSAW_FRONT_SHA256),
++            'unverified camera sensor module')
+     require(mode_index == (24 if back else 4), 'unverified native receive mode')
+     require(len(report['resolutionInfo']) == 1 and len(report['initSettings']) == 1 and
+             report['initSettings'][0]['sensorVersion'] == 0, 'unverified sensor version')
+diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc b/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc
+index afe761f..88cb3fd 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc
++++ b/xnu/files/bsd/dev/annibale/annibale_camera_profile.inc
+@@ -13,6 +13,20 @@ _Static_assert(sizeof(struct annibale_camera_register) == 12, "RWCTAB03 register
+ static int
+ cam_profile_validate(const void *data, size_t bytes)
+ {
++#ifdef WARSAW_PANEL
++	static const uint8_t expected[SHA256_DIGEST_LENGTH] = {
++		0xc9, 0x4f, 0xba, 0xf7, 0x24, 0x85, 0xbf, 0x8a,
++		0xe0, 0x27, 0x62, 0x83, 0x80, 0x9f, 0xc1, 0x0c,
++		0x98, 0xd6, 0x71, 0xc7, 0x33, 0x10, 0x84, 0xb1,
++		0xfe, 0xd5, 0x32, 0x57, 0x01, 0xd4, 0x16, 0x8b,
++	};
++	static const uint8_t expected_back[SHA256_DIGEST_LENGTH] = {
++		0x62, 0xd8, 0xbb, 0x62, 0xc8, 0x69, 0x9d, 0x7e,
++		0x93, 0x03, 0x2c, 0xb3, 0x48, 0x07, 0xd8, 0x46,
++		0x49, 0xaf, 0x78, 0xdc, 0x31, 0x43, 0x22, 0xd5,
++		0x64, 0x3f, 0xcc, 0x90, 0xb2, 0xe2, 0xa4, 0xe3,
++	};
++#else
+ 	static const uint8_t expected[SHA256_DIGEST_LENGTH] = {
+ 		0xc8, 0xe1, 0x07, 0xdf, 0xc7, 0x59, 0x91, 0x28,
+ 		0xb2, 0xb1, 0xe1, 0xef, 0x96, 0x61, 0xcf, 0x62,
+@@ -25,6 +39,7 @@ cam_profile_validate(const void *data, size_t bytes)
+ 		0x53, 0x25, 0x27, 0x49, 0x62, 0xff, 0x9b, 0x17,
+ 		0xe6, 0x90, 0xc3, 0x9f, 0xa3, 0xd4, 0xaf, 0x9e,
+ 	};
++#endif
+ 	const struct annibale_camera_profile *profile = data;
+ 	uint8_t digest[SHA256_DIGEST_LENGTH];
+ 	SHA256_CTX context;
