@@ -11,3 +11,28 @@ index 15d2baa..28c4532 100755
  XCRUN_CLANG = CLANG_CMD
  INC_FLAGS = [
      "-Isrc/boot", "-Isrc/inject", "-Isrc/gfx",
+diff --git a/userland/src/services/input26_sensor_reader.inc b/userland/src/services/input26_sensor_reader.inc
+index df48a43..f6caa5d 100644
+--- a/userland/src/services/input26_sensor_reader.inc
++++ b/userland/src/services/input26_sensor_reader.inc
+@@ -1,6 +1,6 @@
+ /*
+  * The sensors' one reader. It sleeps in the kernel until a sensor has reported; while the panel is off the motion
+- * sensors do not, and nothing here runs. At most 20 passes a second are made of the 130 reports. Part of
++ * sensors do not, and nothing here runs. The default pass rate is capped at 20 Hz. Part of
+  * input26_service.c.
+  */
+ #define SENSOR_PASS_US          50000
+@@ -30,7 +30,12 @@ sensor_reader_run(__unused void *unused)
+ 			input26_mag_poll();
+ 		}
+ 		poll_environment(sensor_reader.client, sensor_reader.prox_service);
++#ifdef WARSAW_PANEL
++		int64_t gyro_us = atomic_load(&motion_report_interval_us[motion_index(HID_EVENT_TYPE_GYRO)]);
++		usleep(gyro_us > 0 && gyro_us < SENSOR_PASS_US ? (useconds_t)gyro_us : SENSOR_PASS_US);
++#else
+ 		usleep(SENSOR_PASS_US);
++#endif
+ 	}
+ 	return NULL;
+ }
