@@ -18,6 +18,11 @@ on:
         type: boolean
         required: false
         default: true
+      enable_bluetooth:
+        description: "Build and stage Bluetooth userland (bluetool, patched bluetoothd, LaunchDaemons)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -169,6 +174,20 @@ jobs:
           # sb_metal_experiment registers the device after Metal initializes its device array.
           mv root/lib/AnnibaleMetal.bundle root/lib/AnnibaleMetal.bundle.disabled
           ls -lh root/
+
+      - name: Build & stage Bluetooth userland (bluetool + patched bluetoothd + LaunchDaemons)
+        if: ${{ !inputs.skip_ipsw_extract && inputs.enable_bluetooth }}
+        run: |
+          set -euo pipefail
+          chmod +x "$GITHUB_WORKSPACE/overlays/bluetooth/"*.sh
+          bash "$GITHUB_WORKSPACE/overlays/bluetooth/build_bluetooth_userland.sh" \
+            "$RUNNER_TEMP/ws/hackios-xnu-userland/userland" \
+            "$RUNNER_TEMP/ws/hackios-xnu-userland/ios26/rootfs" \
+            2>&1 | tee "$RUNNER_TEMP/artifacts/bluetooth-userland-build.log"
+          ls -lh "$RUNNER_TEMP/ws/hackios-xnu-userland/userland/root/bin/bluetool" \
+            "$RUNNER_TEMP/ws/hackios-xnu-userland/userland/root/bin/bluetoothd" \
+            "$RUNNER_TEMP/ws/hackios-xnu-userland/userland/root/LaunchDaemons/"*Blue* \
+            "$RUNNER_TEMP/ws/hackios-xnu-userland/userland/root/LaunchDaemons/"*bluetooth*
 
       - name: Cache v78 zero-VM static deps (apple-auth, mbedtls, unicorn, iOSStore)
         if: ${{ !inputs.skip_ipsw_extract && inputs.enable_v78_zero_vm }}
