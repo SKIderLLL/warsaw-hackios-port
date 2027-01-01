@@ -13,7 +13,7 @@ grep -q '^/annibale/lib/libannibale-media\.dylib ' "$root/etc/inject.conf" ||
 
 for sensor in sunny_ov20b40_front_i ofilm_ovx8000_wide_i; do
     case $sensor in
-        sunny_*) mode=4; tab=ov20b-front; isp=ov20b40 ;;
+        sunny_*) mode=1; tab=ov20b-front; isp=ov20b40 ;;
         ofilm_*) mode=24; tab=ovx8000-wide; isp=ovx8000 ;;
     esac
     module=$top/fw/camera/com.qti.sensormodule.warsaw_$sensor.bin

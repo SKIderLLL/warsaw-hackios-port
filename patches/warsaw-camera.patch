@@ -1,5 +1,5 @@
 diff --git a/userland/build.sh b/userland/build.sh
-index 65a15dd..695966e 100755
+index 65a15dd..57d6c48 100755
 --- a/userland/build.sh
 +++ b/userland/build.sh
 @@ -117,7 +117,8 @@ esac
@@ -12,20 +12,25 @@ index 65a15dd..695966e 100755
  fi
  INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid
  $vt_inject"}
-@@ -515,6 +516,12 @@ for camera_sensor in front wide; do
+@@ -515,6 +516,17 @@ for camera_sensor in front wide; do
  			camera_isp=camera-ovx8000.isp
  			;;
  	esac
 +	if [ "${WARSAW_PANEL:-}" = 1 ]; then
-+		camera_name=warsaw_sunny_ov20b40_front_i
-+		[ "$camera_sensor" = wide ] && camera_name=warsaw_ofilm_ovx8000_wide_i
++		if [ "$camera_sensor" = front ]; then
++			camera_name=warsaw_sunny_ov20b40_front_i
++			camera_mode=1
++			camera_output=camera-ov20b-front-mode1.tab
++		else
++			camera_name=warsaw_ofilm_ovx8000_wide_i
++		fi
 +		camera_module=../../../fw/camera/com.qti.sensormodule.$camera_name.bin
 +		camera_tuned=../../../fw/camera/com.qti.tuned.$camera_name.bin
 +	fi
  	if [ ! -f "$camera_module" ]; then
  		echo "build.sh: missing original camera sensor module: $camera_module" >&2
  		exit 1
-@@ -525,7 +532,7 @@ for camera_sensor in front wide; do
+@@ -525,7 +537,7 @@ for camera_sensor in front wide; do
  		python3 "$camera_tools/camtuning.py" "$camera_tuned" "root/fw/$camera_isp" "$camera_module" "$camera_mode" >/dev/null
  	fi
  done
@@ -327,6 +332,20 @@ index cac44c1..49c5935 100644
 +#endif
  }
  #endif
+diff --git a/userland/src/services/annibale_camera.h b/userland/src/services/annibale_camera.h
+index 5fd599c..e1a1417 100644
+--- a/userland/src/services/annibale_camera.h
++++ b/userland/src/services/annibale_camera.h
+@@ -74,6 +74,9 @@ struct annibale_camera_command {
+ #define ANNIBALE_CAM_INFO_FLAG_NATIVE_PROFILE   (1u << 5)
+ #define ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4      (1u << 6)
+ #define ANNIBALE_CAM_INFO_FLAG_BACK_MODE24      (1u << 7)
++#ifdef WARSAW_PANEL
++#define ANNIBALE_CAM_INFO_FLAG_FRONT_MODE1      (1u << 8)
++#endif
+ 
+ struct annibale_camera_info {
+ 	uint32_t        flags;          /* ANNIBALE_CAM_INFO_FLAG_*; native completion is reported separately */
 diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
 index 5de77a8..b567d35 100644
 --- a/userland/src/services/camera_device.c
@@ -494,6 +513,36 @@ index 5de77a8..b567d35 100644
  	if (key_is(key, "StillImageCaptureNow")) {
  		pthread_mutex_lock(&s->lock);
  		int fm = s->flash_mode;
+diff --git a/userland/src/services/camera_device_native.inc b/userland/src/services/camera_device_native.inc
+index 1a5e09c..240eab3 100644
+--- a/userland/src/services/camera_device_native.inc
++++ b/userland/src/services/camera_device_native.inc
+@@ -2,7 +2,11 @@
+ #include <sys/ioctl.h>
+ #include <sys/stat.h>
+ 
++#ifdef WARSAW_PANEL
++#define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov20b-front-mode1.tab"
++#else
+ #define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov20b-front-mode4.tab"
++#endif
+ #define CAMERA_BACK_PROFILE "/annibale/fw/camera-ovx8000-wide-mode24.tab"
+ 
+ /* close() releases the installed profile, so every device session installs it once. */
+@@ -23,8 +27,13 @@ camera_native_open(uint32_t sensor, struct annibale_camera_profile *profile)
+ 		return -1;
+ 	}
+ 	uint32_t profile_bytes = sensor == 1 ? ANNIBALE_CAMERA_BACK_PROFILE_BYTES : ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;
++#ifdef WARSAW_PANEL
++	uint32_t mode = sensor == 1 ? 24u : 1u;
++	uint32_t capability = sensor == 1 ? ANNIBALE_CAM_INFO_FLAG_BACK_MODE24 : ANNIBALE_CAM_INFO_FLAG_FRONT_MODE1;
++#else
+ 	uint32_t mode = sensor == 1 ? 24u : 4u;
+ 	uint32_t capability = sensor == 1 ? ANNIBALE_CAM_INFO_FLAG_BACK_MODE24 : ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4;
++#endif
+ 	packet.command.bytes = profile_bytes;
+ 	source = open(sensor == 1 ? CAMERA_BACK_PROFILE : CAMERA_FRONT_PROFILE, O_RDONLY);
+ 	if (source < 0) {
 diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
 index 3cfa143..e0d2414 100644
 --- a/userland/src/services/camera_device_stream.inc
