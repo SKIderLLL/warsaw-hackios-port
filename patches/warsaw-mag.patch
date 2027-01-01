@@ -12,7 +12,7 @@ index 15d2baa..28c4532 100755
  INC_FLAGS = [
      "-Isrc/boot", "-Isrc/inject", "-Isrc/gfx",
 diff --git a/userland/src/services/input26_service.c b/userland/src/services/input26_service.c
-index 6833f31..8be4bf3 100644
+index 6833f31..3daec47 100644
 --- a/userland/src/services/input26_service.c
 +++ b/userland/src/services/input26_service.c
 @@ -690,6 +690,9 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
@@ -25,3 +25,13 @@ index 6833f31..8be4bf3 100644
  	    (page == HID_PAGE_APPLE_VENDOR &&
  	    (usage == HID_USAGE_APPLE_ACCEL || usage == HID_USAGE_APPLE_GYRO)) ||
  	    (page == HID_PAGE_SENSOR && usage == HID_USAGE_DEVICE_ORIENTATION)) {
+@@ -1470,6 +1473,9 @@ input_run(void)
+         return 1;
+     }
+     start_motion_services(client, prox_service);
++#ifdef WARSAW_PANEL
++    if (mag_enabled && spu6_registry_id) bind_spu_id(spu6_registry_id + 1, "magnetometer predicted");
++#endif
+     if (mag_enabled) input26_mag_start(client);
+     start_sensor_reader(client, prox_service, mag_enabled);
+     screen = make_service(client, "Annibale touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
