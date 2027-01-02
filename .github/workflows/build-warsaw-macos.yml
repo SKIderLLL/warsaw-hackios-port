@@ -116,6 +116,7 @@ jobs:
             git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-hud.patch"
             git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-direct-overlay.patch"
             git apply "$GITHUB_WORKSPACE/patches/warsaw-preempt.patch"
+            git apply "$GITHUB_WORKSPACE/patches/warsaw-v0315-perf.patch"
           fi
           git log --oneline -n 5
 

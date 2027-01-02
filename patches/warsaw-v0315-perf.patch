@@ -1,0 +1,192 @@
+diff --git a/xnu/files/bsd/dev/annibale/annibale_cpufreq.c b/xnu/files/bsd/dev/annibale/annibale_cpufreq.c
+--- a/xnu/files/bsd/dev/annibale/annibale_cpufreq.c
++++ b/xnu/files/bsd/dev/annibale/annibale_cpufreq.c
+@@ -615,6 +615,13 @@
+ 	return pd->push;
+ }
+ 
++/* An input thread may advance touch_at past the governor's earlier snapshot of `now`. */
++static inline bool
++perf_touch_active(uint64_t now, uint64_t touched, uint64_t window)
++{
++	return touched != 0 && (touched > now || now - touched < window);
++}
++
+ /* The level the governor wants for domain d, given its busiest core's thousandths busy. */
+ static uint32_t
+ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool valid, int32_t t,
+@@ -653,7 +660,7 @@
+ 	while (want < pd->ceiling && pd->khz[want] < khz) {
+ 		want++;
+ 	}
+-	if (((touched != 0 && now - touched < boost_abs) || wi_boost) && want < pd->boost) {
++	if ((perf_touch_active(now, touched, boost_abs) || wi_boost) && want < pd->boost) {
+ 		want = pd->boost;
+ 	}
+ 	want = MAX(want, push);
+@@ -919,7 +926,7 @@
+ 		bool overrun_boost = now < os_atomic_load(&wi_overrun_until, relaxed) || ui_q >= 2;
+ 		bool rush = now < os_atomic_load(&wi_rush_until, relaxed);
+ 		uint64_t touched = os_atomic_load(&touch_at, relaxed);
+-		uint32_t boosts = (touched != 0 && now - touched < boost_abs ? 1 : 0) |
++		uint32_t boosts = (perf_touch_active(now, touched, boost_abs) ? 1 : 0) |
+ 		    (wi_boost ? 2 : 0) | (overrun_boost || rush ? 4 : 0);
+ 		for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
+ 			__typeof__(perf_domain[0]) *pd = &perf_domain[d];
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+@@ -877,16 +877,17 @@
+ 		return kIOReturnNotReady;
+ 	}
+ 	struct gpu_kept * found = NULL;
+-	uint64_t old;
++	uint64_t old, expire_before;
+ 
+ 	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
++	expire_before = began > old ? began - old : 0;
+ 	bool size_seen = false;         /* the pool has an entry of the size asked, whatever its flags: a miss is for the flags */
+ 	uint32_t expired = 0;
+ 
+ 	for (uint32_t i = 0; i < GPU_KEPT; i++) {
+ 		struct gpu_kept * k = &fKept[i];
+ 
+-		if (k->memory != NULL && began - k->since > old && expired < GPU_EXPIRE_BUDGET) {
++		if (k->memory != NULL && k->since < expire_before && expired < GPU_EXPIRE_BUDGET) {
+ 			if (!dropKept(k, &garbage)) {
+ 				ioUnlock(io, acq);
+ 				gpuGarbageFlush(&garbage);
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+--- a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+@@ -898,8 +898,11 @@
+ 		return;
+ 	}
+ 	touched = annibale_cpufreq_touched();
+-	absolutetime_to_nanoseconds(now - touched, &touch_age);
+-	touch_boost = touched != 0 && touched <= now && touch_age < (uint64_t)adreno8_touch_ms * 1000000;
++	touch_boost = false;
++	if (touched != 0 && touched <= now) {
++		absolutetime_to_nanoseconds(now - touched, &touch_age);
++		touch_boost = touch_age < (uint64_t)adreno8_touch_ms * 1000000;
++	}
+ 	interactive_boost = touch_boost || annibale_perfctl_gpu_interactive_active(now) || annibale_gpu_focal_active(now);
+ 	absolutetime_to_nanoseconds(now - adreno8_speed_ticked, &since);
+ 	if (gov_on && adreno8_gov_paused) {
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs.h b/xnu/files/bsd/miscfs/apfs/apfs.h
+--- a/xnu/files/bsd/miscfs/apfs/apfs.h
++++ b/xnu/files/bsd/miscfs/apfs/apfs.h
+@@ -230,6 +230,7 @@
+ 	 */
+ 	struct apfs_inode  an_ino;
+ 	bool               an_orphan;   /* unlinked while open: reaped at vnop_inactive */
++	bool               an_gone;     /* unlinked/overwritten and recycled (atomic): skip wflush in vclean */
+ 	uint64_t           an_wseq;     /* the commit its last change goes out with (apfs_wcommits) */
+ 	/*
+ 	 * A symbolic link's target, read once: every path through the link asks for it again
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vnops_dir.inc b/xnu/files/bsd/miscfs/apfs/apfs_vnops_dir.inc
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vnops_dir.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vnops_dir.inc
+@@ -198,9 +198,12 @@
+ static void
+ apfs_wgone(vnode_t vp)
+ {
++	struct apfs_node *an = APFS_VP(vp);
++
+ 	if (vnode_isreg(vp)) {
+ 		ubc_setsize(vp, 0);
+ 	}
++	os_atomic_store(&an->an_gone, true, release);
+ 	vnode_recycle(vp);
+ }
+ 
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc b/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vnops_write.inc
+@@ -467,6 +467,10 @@
+ 	if (an->an_wseq > apfs_wcommits(am)) {
+ 		return apfs_wcommit(am, false, an->an_wseq, APFS_WHY_FSYNC);
+ 	}
++	if (os_atomic_load(&an->an_gone, acquire) &&
++	    vnode_isrecycled(vp) && !vnode_isinuse(vp, 0) && ubc_getsize(vp) == 0) {
++		return 0;
++	}
+ 	return apfs_wdata_dirty(am) ? apfs_wflush(am) : 0;
+ }
+ 
+diff --git a/xnu/files/bsd/dev/annibale/annibale_adsp_ipcrtr.inc b/xnu/files/bsd/dev/annibale/annibale_adsp_ipcrtr.inc
+--- a/xnu/files/bsd/dev/annibale/annibale_adsp_ipcrtr.inc
++++ b/xnu/files/bsd/dev/annibale/annibale_adsp_ipcrtr.inc
+@@ -119,6 +119,36 @@ adsp_qrtr_send(const void *data, uint32_t length)
+ 	return 0;
+ }
+ 
++/*
++ * Copy chunk bytes starting at (r + 16) mod q_sz from the SMEM RX ring into dst.
++ * smem_peek() performs byte-wise volatile reads over VM_WIMG_WCOMB memory, so any
++ * byte offset/length is safe; splitting into at most two contiguous calls avoids
++ * per-byte 64-bit modulo and repeated bounds/mapping checks.
++ */
++static bool
++adsp_ipcrtr_ring_copy(uint32_t q_off, uint32_t q_sz, uint32_t r, uint32_t chunk, uint8_t *dst)
++{
++	if (chunk == 0) {
++		return true;
++	}
++	if (q_sz == 0 || chunk > q_sz) {
++		return false;
++	}
++	uint32_t start = (uint32_t)(((uint64_t)r + 16ULL) % (uint64_t)q_sz);
++	uint32_t first = q_sz - start;
++	if (first > chunk) {
++		first = chunk;
++	}
++	if ((uint64_t)q_off + (uint64_t)start > UINT32_MAX ||
++	    !smem_peek(q_off + start, dst, first)) {
++		return false;
++	}
++	if (chunk > first && !smem_peek(q_off, dst + first, chunk - first)) {
++		return false;
++	}
++	return true;
++}
++
+ /*
+  * Feed one GLINK_TX_DATA / GLINK_TX_DATA_CONT chunk for IPCRTR under glink_rx_lock.
+  * On completion (left == 0), returns a heap-copied packet in *out_buf / *out_len for
+@@ -142,8 +172,15 @@ adsp_ipcrtr_rx_chunk(uint16_t cmd, uint16_t param, uint32_t q_off, uint32_t q_sz
+ 		adsp_ipcrtr_rx.oversize = false;
+ 		adsp_ipcrtr_rx.cid = param;
+ 		adsp_ipcrtr_rx.total_len = (uint32_t)total;
+-		for (uint32_t i = 0; i < chunk; i++) {
+-			smem_peek(q_off + (((uint64_t)r + 16ULL + i) % q_sz), &adsp_ipcrtr_rx.buf[i], 1);
++		if (!adsp_ipcrtr_ring_copy(q_off, q_sz, r, chunk, adsp_ipcrtr_rx.buf)) {
++			adsp_ipcrtr_rx.oversize = true;
++			adsp_ipcrtr_rx.total_len = 0;
++			adsp_ipcrtr_rx.assembled_len = 0;
++			if (left == 0) {
++				adsp_ipcrtr_rx.in_progress = false;
++				adsp_ipcrtr_rx.oversize = false;
++			}
++			return;
+ 		}
+ 		adsp_ipcrtr_rx.assembled_len = chunk;
+ 	} else {
+@@ -166,9 +203,14 @@ adsp_ipcrtr_rx_chunk(uint16_t cmd, uint16_t param, uint32_t q_off, uint32_t q_sz
+ 			}
+ 			return;
+ 		}
+-		for (uint32_t i = 0; i < chunk; i++) {
+-			smem_peek(q_off + (((uint64_t)r + 16ULL + i) % q_sz),
+-			    &adsp_ipcrtr_rx.buf[adsp_ipcrtr_rx.assembled_len + i], 1);
++		if (!adsp_ipcrtr_ring_copy(q_off, q_sz, r, chunk,
++		    &adsp_ipcrtr_rx.buf[adsp_ipcrtr_rx.assembled_len])) {
++			adsp_ipcrtr_rx.oversize = true;
++			if (left == 0) {
++				adsp_ipcrtr_rx.in_progress = false;
++				adsp_ipcrtr_rx.oversize = false;
++			}
++			return;
+ 		}
+ 		adsp_ipcrtr_rx.assembled_len += chunk;
+ 	}

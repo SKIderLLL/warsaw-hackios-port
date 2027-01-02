@@ -85,13 +85,33 @@ cmd_patch() {
 
   if git -C "$KERNEL_DIR" apply --reverse --check "$KERNEL_PATCH" >/dev/null 2>&1; then
     echo "[OK] xnu-kernel-warsaw.patch is already applied in $KERNEL_DIR"
-    return 0
+  else
+    echo "[STEP] Checking and applying $KERNEL_PATCH"
+    git -C "$KERNEL_DIR" apply --check "$KERNEL_PATCH"
+    git -C "$KERNEL_DIR" apply "$KERNEL_PATCH"
+    echo "[OK] Applied xnu-kernel-warsaw.patch"
   fi
 
-  echo "[STEP] Checking and applying $KERNEL_PATCH"
-  git -C "$KERNEL_DIR" apply --check "$KERNEL_PATCH"
-  git -C "$KERNEL_DIR" apply "$KERNEL_PATCH"
-  echo "[OK] Applied xnu-kernel-warsaw.patch"
+  # Additional kernel overlays (HUD, direct-overlay, adreno8_preempt=1, v0.3.15 perf)
+  for extra_patch in \
+    "$WARSAW_PORT_DIR/patches/gpu2/warsaw-hud.patch" \
+    "$WARSAW_PORT_DIR/patches/gpu2/warsaw-direct-overlay.patch" \
+    "$WARSAW_PORT_DIR/patches/warsaw-preempt.patch" \
+    "$WARSAW_PORT_DIR/patches/warsaw-v0315-perf.patch"; do
+    if [[ ! -s "$extra_patch" ]]; then
+      echo "[WARN] Extra patch not found, skipping: $extra_patch"
+      continue
+    fi
+    pname="$(basename "$extra_patch")"
+    if git -C "$KERNEL_DIR" apply --reverse --check "$extra_patch" >/dev/null 2>&1; then
+      echo "[OK] $pname already applied"
+    else
+      echo "[STEP] Applying $pname"
+      git -C "$KERNEL_DIR" apply --check "$extra_patch"
+      git -C "$KERNEL_DIR" apply "$extra_patch"
+      echo "[OK] Applied $pname"
+    fi
+  done
 }
 
 stage_kernel_firmware() {
