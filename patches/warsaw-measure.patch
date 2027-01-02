@@ -1,0 +1,49 @@
+diff --git a/tools/mesa/air/air_metal_yuv.inc b/tools/mesa/air/air_metal_yuv.inc
+index f7210cc..91b506e 100644
+--- a/tools/mesa/air/air_metal_yuv.inc
++++ b/tools/mesa/air/air_metal_yuv.inc
+@@ -126,6 +126,9 @@ lower_yuv(nir_shader *nir, const struct rwa_yuv_key *key, char *why, size_t why_
+                 !(key->mask & (1u << tex->texture_index)) || nir_tex_instr_is_query(tex))
+                continue;
+             if ((tex->op != nir_texop_tex && tex->op != nir_texop_txl &&
++#ifdef WARSAW_PANEL
++                 tex->op != nir_texop_txf &&
++#endif
+                  tex->op != nir_texop_txb && tex->op != nir_texop_txd) ||
+                 tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
+                 tex->is_shadow || tex->def.num_components != 4 ||
+@@ -165,6 +168,15 @@ lower_yuv(nir_shader *nir, const struct rwa_yuv_key *key, char *why, size_t why_
+                nir_def_rewrite_uses_after(&tex->def, low_bits);
+             }
+             if (plane == 1) {
++#ifdef WARSAW_PANEL
++               /* Integer reads address one chroma texel per 2x2 luma block. */
++               if (tex->op == nir_texop_txf) {
++                  b.cursor = nir_before_instr(instr);
++                  int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++                  nir_src *xy = &tex->src[coord].src;
++                  nir_src_rewrite(xy, nir_ushr_imm(&b, xy->ssa, 1));
++               }
++#endif
+                tex->texture_index = key->uv_slot[tex->texture_index];
+                /* gather_info does not update this mask; IR3 sizes fragment
+                 * texture descriptors from its highest set bit. */
+diff --git a/tools/mesa/rebase-26/0017-nir-yuv-explicit-lod.patch b/tools/mesa/rebase-26/0017-nir-yuv-explicit-lod.patch
+index 26a9bd1..f138e4c 100644
+--- a/tools/mesa/rebase-26/0017-nir-yuv-explicit-lod.patch
++++ b/tools/mesa/rebase-26/0017-nir-yuv-explicit-lod.patch
+@@ -1,9 +1,12 @@
+ --- a/src/compiler/nir/nir_lower_tex.c
+ +++ b/src/compiler/nir/nir_lower_tex.c
+-@@ -315 +315,2 @@
++@@ -315 +315,5 @@
+ -   assert(tex->op == nir_texop_tex);
+ +   assert(tex->op == nir_texop_tex || tex->op == nir_texop_txl ||
+++#ifdef WARSAW_PANEL
+++          tex->op == nir_texop_txf ||
+++#endif
+ +          tex->op == nir_texop_txb || tex->op == nir_texop_txd);
+-@@ -326 +327 @@
++@@ -326 +330 @@
+ -   plane_tex->op = nir_texop_tex;
+ +   plane_tex->op = tex->op;
