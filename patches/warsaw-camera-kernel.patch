@@ -44,7 +44,7 @@ index 96e98af..e7fd797 100644
      require(cfa in (1, 2, 3, 4), 'unsupported colour filter arrangement')
      bayer = {1: 3, 2: 2, 3: 1, 4: 0}[cfa]
 diff --git a/xnu/files/bsd/dev/annibale/annibale_camera.c b/xnu/files/bsd/dev/annibale/annibale_camera.c
-index 0c93bec..9109267 100644
+index 0c93bec..28189f8 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_camera.c
 +++ b/xnu/files/bsd/dev/annibale/annibale_camera.c
 @@ -358,7 +358,9 @@ cam_hardware_power_up(void)
@@ -81,7 +81,30 @@ index 0c93bec..9109267 100644
  		}
  		if (cam_native_back_mode24()) {
  			fl |= ANNIBALE_CAM_INFO_FLAG_BACK_MODE24;
-@@ -1014,7 +1022,9 @@ annibale_camera_return_quiesce(void)
+@@ -896,6 +904,14 @@ cam_return_lens_park(void)
+ 		return;
+ 	}
+ 	if (wide_bus_mode == 1u && cci_ready && cci0_base != 0) {
++#ifdef WARSAW_PANEL
++		if (cam_return_cci0_write(OVX8000_LENS_SLAVE, 0x14u, 0x08u, 0, 3u)) {
++			cam_return_spin_us(10000u);
++			if (cam_return_cci0_write(OVX8000_LENS_SLAVE, 0x0cu, 0, 0, 2u)) {
++				cam_return_spin_us(200u);
++			}
++		}
++#else
+ 		uint32_t pos = cam_native_applied_focus;
+ 		bool walked = true;
+ 		while (pos != ANNIBALE_CAMERA_NO_FOCUS && pos != OVX8000_LENS_REST) {
+@@ -910,6 +926,7 @@ cam_return_lens_park(void)
+ 		if (walked && cam_return_cci0_write(OVX8000_LENS_SLAVE, 0x02u, 0x01u, 0u, 2u)) {
+ 			cam_return_spin_us(200u);
+ 		}
++#endif
+ 	}
+ 	cam_native_lens_ready = false;
+ 	cam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;
+@@ -1014,7 +1031,9 @@ annibale_camera_return_quiesce(void)
  	if (tlmm_base != 0) {
  		tlmm_set_out(GPIO_WIDE_RESET, false);
  		tlmm_set_out(GPIO_FRONT_RESET, false);
@@ -92,7 +115,7 @@ index 0c93bec..9109267 100644
  	cam_clocks_down();
  	cam_is_open = false;
 diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc b/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc
-index 3e1ee19..dc4b7b5 100644
+index 3e1ee19..7788d07 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc
 +++ b/xnu/files/bsd/dev/annibale/annibale_camera_clock.inc
 @@ -345,9 +345,13 @@ cam_native_sensor_power(bool up)
@@ -139,7 +162,43 @@ index 3e1ee19..dc4b7b5 100644
  	bool back = cam_profile->sensor == 1u;
  	/*
  	 * Back sensor, as its vendor plugin's FillExposureSettings writes mode 24: 0x3506 is 0xfb from
-@@ -550,6 +558,8 @@ cam_native_apply_focus(bool force)
+@@ -500,6 +508,9 @@ cam_native_apply_exposure_regs(bool force)
+ 
+ static bool cam_native_lens_ready;
+ 
++#ifdef WARSAW_PANEL
++static uint32_t chm9600_macro, chm9600_inf;
++#else
+ static uint32_t
+ cam_native_lens_next_step(uint32_t from, uint32_t to)
+ {
+@@ -534,14 +545,25 @@ cam_native_lens_walk(uint32_t from, uint32_t to)
+ 	return true;
+ }
+ 
++#endif
++
+ static void
+ cam_native_apply_focus(bool force)
+ {
+ 	if (!cam_native_lens_ready || (!force && cam_native_focus == cam_native_applied_focus)) {
+ 		return;
+ 	}
++#ifdef WARSAW_PANEL
++	/* Convert the worker's logical AF interval to the module's 12-bit DAC. */
++	uint32_t pos = MAX(cam_native_focus, OVX8000_FOCUS_NEAR);
++	uint32_t dac = chm9600_inf + (chm9600_macro - chm9600_inf) *
++	    (OVX8000_FOCUS_MAX - pos) / (OVX8000_FOCUS_MAX - OVX8000_FOCUS_NEAR);
++	cam_native_focus_steps++;
++	if (!wide_bus_write(OVX8000_LENS_SLAVE, 0x14u, (uint8_t)(dac >> 8), (uint8_t)dac, 3u)) {
++#else
+ 	if (!cam_native_lens_walk(cam_native_applied_focus == ANNIBALE_CAMERA_NO_FOCUS ?
+ 	    OVX8000_LENS_REST : cam_native_applied_focus, cam_native_focus)) {
++#endif
+ 		say("lens position %u failed\n", cam_native_focus);
+ 		cam_native_lens_ready = false;
+ 		cam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;
+@@ -550,6 +572,8 @@ cam_native_apply_focus(bool force)
  	cam_native_applied_focus = cam_native_focus;
  }
  
@@ -148,7 +207,7 @@ index 3e1ee19..dc4b7b5 100644
  /* A GT9764V register of `count` (1 or 2) bytes, most significant first; UINT32_MAX when unread. */
  static uint32_t
  cam_native_lens_read(uint8_t reg, uint32_t count)
-@@ -595,6 +605,7 @@ cam_native_lens_up(void)
+@@ -595,10 +619,19 @@ cam_native_lens_up(void)
  	    found_control, found_position, control, position, mode, timing);
  	cam_native_apply_focus(true);
  }
@@ -156,8 +215,28 @@ index 3e1ee19..dc4b7b5 100644
  
  static void
  cam_native_lens_down(void)
+ {
++#ifdef WARSAW_PANEL
++	if (cam_native_lens_ready && wide_bus_write(OVX8000_LENS_SLAVE, 0x14u, 0x08u, 0, 3u)) {
++		delay_for_interval(10000u, NSEC_PER_USEC);
++		if (wide_bus_write(OVX8000_LENS_SLAVE, 0x0cu, 0, 0, 2u)) {
++			delay_for_interval(200u, NSEC_PER_USEC);
++		}
++	}
++#else
+ 	if (cam_native_lens_ready && cam_native_applied_focus != ANNIBALE_CAMERA_NO_FOCUS &&
+ 	    cam_native_lens_walk(cam_native_applied_focus, OVX8000_LENS_REST)) {
+ 		delay_for_interval(OVX8000_LENS_STEP_US, NSEC_PER_USEC);
+@@ -606,6 +639,7 @@ cam_native_lens_down(void)
+ 	if (cam_native_lens_ready && wide_bus_write(OVX8000_LENS_SLAVE, 0x02u, 0x01u, 0, 2u)) {
+ 		delay_for_interval(200, NSEC_PER_USEC);
+ 	}
++#endif
+ 	cam_native_lens_ready = false;
+ 	cam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;
+ }
 diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_exposure.inc b/xnu/files/bsd/dev/annibale/annibale_camera_exposure.inc
-index 4c342ba..9e65070 100644
+index 4c342ba..c972eda 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_camera_exposure.inc
 +++ b/xnu/files/bsd/dev/annibale/annibale_camera_exposure.inc
 @@ -1,6 +1,6 @@
@@ -168,7 +247,21 @@ index 4c342ba..9e65070 100644
   *     FLL=3333, vertOffset=4, line_ns=10000, gain_unity=256, gain_max=4088, black=64 (10-bit)
   *   - Rear wide sensor (sensor=1, OVX8000/OV50E40 mode 24, 2560x1920@30):
   *     FLL=6250, vertOffset=32, line_ns=5333, gain_unity=256, gain_max=4096, black=64 (10-bit)
-@@ -56,10 +56,15 @@ static uint32_t cam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;   /* ... wr
+@@ -31,8 +31,13 @@
+ #define OVX8000_M24_GAIN_UNITY  256u
+ #define OVX8000_M24_GAIN_MAX    4096u
+ #define OVX8000_M24_BLACK_10BIT 64u
++#ifdef WARSAW_PANEL
++#define OVX8000_FOCUS_NEAR      16u
++#define OVX8000_FOCUS_DEFAULT   700u    /* start at calibrated infinity */
++#else
+ /* Matches actuatorDriver initialCode (0x0113 = 275) and calibrated upper bound (700). */
+ #define OVX8000_FOCUS_DEFAULT   275u
++#endif
+ #define OVX8000_FOCUS_MAX       700u
+ 
+ static uint32_t cam_native_exposure_lines;
+@@ -56,10 +61,15 @@ static uint32_t cam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;   /* ... wr
  static uint32_t cam_native_shown[3][4];
  
  static bool
@@ -185,7 +278,7 @@ index 4c342ba..9e65070 100644
  }
  
  static bool
-@@ -105,7 +110,7 @@ cam_native_exposure_reset(void)
+@@ -105,7 +115,7 @@ cam_native_exposure_reset(void)
  static void
  cam_native_exposure_defaults(const struct annibale_camera_profile *p)
  {
@@ -194,7 +287,7 @@ index 4c342ba..9e65070 100644
  		cam_native_frame_lines = OV20B_M4_FLL_MIN;
  		cam_native_exposure_lines = OV20B_M4_FLL_MIN - OV20B_M4_MARGIN;
  		cam_native_gain = OV20B_M4_GAIN_DEFAULT;
-@@ -126,7 +131,7 @@ cam_native_exposure_set(const struct annibale_camera_profile *p,
+@@ -126,7 +136,7 @@ cam_native_exposure_set(const struct annibale_camera_profile *p,
  	if (lines == 0 || gain == 0) {
  		return false;
  	}
@@ -203,7 +296,7 @@ index 4c342ba..9e65070 100644
  		uint32_t fll = frame_lines >= OV20B_M4_FLL_MIN ?
  		    MIN(frame_lines, OV20B_M4_FLL_MAX) : OV20B_M4_FLL_MIN;
  		uint32_t max_lines = fll - OV20B_M4_MARGIN;
-@@ -167,7 +172,7 @@ cam_native_frame_exposure(const struct annibale_camera_profile *p,
+@@ -167,7 +177,7 @@ cam_native_frame_exposure(const struct annibale_camera_profile *p,
  	if (f == NULL || lines == 0 || gain == 0) {
  		return;
  	}
@@ -230,7 +323,7 @@ index 502c95e..a256f23 100644
  
  static inline uint32_t
 diff --git a/xnu/files/bsd/dev/annibale/annibale_camera_native.inc b/xnu/files/bsd/dev/annibale/annibale_camera_native.inc
-index 59b7e5c..4ff9454 100644
+index 59b7e5c..8be8a29 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_camera_native.inc
 +++ b/xnu/files/bsd/dev/annibale/annibale_camera_native.inc
 @@ -86,7 +86,7 @@ cam_native_recoverable(uint32_t error)
@@ -251,11 +344,28 @@ index 59b7e5c..4ff9454 100644
  		return ENXIO;
  	}
  	if (!cam_native_buffer()) {
-@@ -282,7 +282,9 @@ cam_native_prepare(void)
+@@ -282,7 +282,26 @@ cam_native_prepare(void)
  		return EIO;
  	}
  	cam_native_eeprom_load();
-+#ifndef WARSAW_PANEL
++#ifdef WARSAW_PANEL
++	if (back && cam_eeprom_valid && cam_eeprom_cache[1] == 0x07u) {
++		chm9600_macro = cam_eeprom_u16_be(0x002du);
++		chm9600_inf = cam_eeprom_u16_be(0x0031u);
++		if (chm9600_macro > 4095u || chm9600_macro <= chm9600_inf) {
++			return EINVAL;
++		}
++		if (!wide_bus_write(OVX8000_LENS_SLAVE, 0x0cu, 1u, 0, 2u)) {
++			return EIO;
++		}
++		delay_for_interval(1000u, NSEC_PER_USEC);
++		cam_native_lens_ready = true;
++		cam_native_apply_focus(true);
++		if (!cam_native_lens_ready) {
++			return EIO;
++		}
++	}
++#else
  	cam_native_lens_up();
 +#endif
  	cam_native_initialized = true;
