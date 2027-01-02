@@ -10,7 +10,7 @@ on:
       component:
         description: "Build only this warsaw component without IPSW extraction"
         type: choice
-        options: [full, input26-service, heading, video, camera, measure]
+        options: [full, input26-service, video, camera]
         default: full
       skip_ipsw_extract:
         description: "Dry-run check only (skip 10.4 GB IPSW download)"
@@ -41,41 +41,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  measure:
-    if: inputs.component == 'measure'
-    runs-on: macos-15-intel
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -DWARSAW_PANEL -Os -fobjc-arc -dynamiclib tools/warsaw-measure.m -framework Foundation -framework ARKit -framework OSLog -framework CoreMotion -o warsaw-measure.dylib
-          codesign -f -s - warsaw-measure.dylib
-      - uses: actions/upload-artifact@v4
-        with:
-          name: warsaw-measure
-          path: warsaw-measure.dylib
-
-  heading:
-    if: inputs.component == 'heading'
-    runs-on: macos-26
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -Os -fobjc-arc -dynamiclib tools/warsaw-heading.m -framework UIKit -framework Foundation -framework CoreMotion -framework CoreLocation -o warsaw-heading.dylib
-          codesign -f -s - warsaw-heading.dylib
-          curl -fsSL https://raw.githubusercontent.com/iola1999/hackios-xnu-kernel/bcc3590409f0d70a73af24b4cd960c46f1d1ea48/xnu/files/bsd/sys/annibale_sensors.h -o tools/annibale_sensors.h
-          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -Os tools/warsaw-sampling.c -o warsaw-sampling
-          codesign -f -s - warsaw-sampling
-      - uses: actions/upload-artifact@v4
-        with:
-          name: warsaw-heading
-          path: |
-            warsaw-heading.dylib
-            warsaw-sampling
-
   component:
     if: inputs.component == 'input26-service' || inputs.component == 'video' || inputs.component == 'camera'
     runs-on: ${{ inputs.intel_runner && 'macos-15-intel' || (inputs.component == 'video' || inputs.component == 'camera') && 'macos-15' || 'macos-26' }}
