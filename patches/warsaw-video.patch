@@ -1,0 +1,132 @@
+diff --git a/userland/build.sh b/userland/build.sh
+index 90b0192..65a15dd 100755
+--- a/userland/build.sh
++++ b/userland/build.sh
+@@ -115,8 +115,12 @@ case "$BB_LAND_MASK" in
+ esac
+ 
+ SILEO_BIN="chmod cp mkdir mv rm"
++vt_inject="/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test mediaplaybackd replayd"
++if [ "${WARSAW_PANEL:-}" = 1 ]; then
++	vt_inject="/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd cameracaptured Camera com.apple.WebKit.GPU video_decode_test video_player_test airplayd mediaplaybackd replayd"
++fi
+ INJECT=${INJECT-"/annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid
+-/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test mediaplaybackd replayd"}
++$vt_inject"}
+ 
+ [ -n "$STOREFRONT" ] && INJECT="$INJECT
+ /annibale/lib/libannibale-store.dylib appstored AppStore
+@@ -364,6 +368,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
+ 		[ -f obj/$l ] && cp obj/$l root/lib/
+ 	done
+ 
++	if [ "${WARSAW_PANEL:-}" = 1 ]; then
++		mkdir -p root/lib/VideoEncoders
++		cp obj/H264H7.videoencoder root/lib/VideoEncoders/
++	fi
++
+ 	air_lib=${AIR_DYLIB:-../out/ios26-resume/bbmetal-device/libannibaleair.dylib}
+ 	if [ -f "$air_lib" ]; then
+ 		case " $(lipo -archs "$air_lib" 2>/dev/null) " in
+@@ -532,6 +541,9 @@ for _iris_fw in ../out/fw-iris/vpu35_4v.mbn ../fw-iris/vpu35_4v.mbn; do
+ 	fi
+ done
+ unset _iris_fw
++if [ "${WARSAW_PANEL:-}" = 1 ] && [ -f ../../../fw/vpu35_4v.mbn ]; then
++	install -m 0644 ../../../fw/vpu35_4v.mbn root/fw/
++fi
+ 
+ fwhave= fwnone=
+ for d in gpu camera audio; do
+@@ -695,6 +707,10 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
+ 		echo "  ${app##*/} in /Applications ($(du -sm "$app" | cut -f1) MB from ../apps)"
+ 	done
+ 
++	if [ "${WARSAW_PANEL:-}" = 1 ]; then
++		mkdir -p sysroot/System/Library/VideoEncoders
++		install -m 0755 root/lib/VideoEncoders/H264H7.videoencoder sysroot/System/Library/VideoEncoders/
++	fi
+ 	mkdir -p sysroot/System/Library/Audio/Plug-Ins/HAL
+ 	ln -sf /annibale/lib/AnnibaleAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/AnnibaleAudio.driver
+ 
+diff --git a/userland/compile_targets.py b/userland/compile_targets.py
+index 15d2baa..22d8a0c 100755
+--- a/userland/compile_targets.py
++++ b/userland/compile_targets.py
+@@ -333,6 +335,21 @@ TARGETS = [
+     },
+ ]
+ 
++if os.environ.get("WARSAW_PANEL") == "1":
++    vt = next(t for t in TARGETS if t["name"] == "libannibale-vt.dylib")
++    vt["sources"] += ["src/inject/videotoolbox_avc.mm", "src/inject/videotoolbox_replaykit.mm"]
++    vt["flags"] += [
++        "-DANNIBALE_AVC", "-iquote../../hackios-xnu-kernel/xnu/files/bsd/sys",
++        "-framework", "Accelerate", "-framework", "Foundation", "-lc++",
++    ]
++    TARGETS.append({
++        "name": "H264H7.videoencoder",
++        "type": "dylib",
++        "install_name": "/System/Library/VideoEncoders/H264H7.videoencoder",
++        "sources": ["src/inject/h264h7_plugin.c", "src/inject/videotoolbox_avc.mm"],
++        "flags": vt["flags"] + ["-Wl,-not_for_dyld_shared_cache"],
++    })
++
+ 
+ def sha256_file(path: Path) -> str:
+     """Compute SHA-256 digest of file."""
+diff --git a/userland/src/inject/h264h7_plugin.c b/userland/src/inject/h264h7_plugin.c
+new file mode 100644
+index 0000000..6b588cf
+--- /dev/null
++++ b/userland/src/inject/h264h7_plugin.c
+@@ -0,0 +1,16 @@
++#include <CoreMedia/CoreMedia.h>
++#include <dispatch/dispatch.h>
++#include <stdbool.h>
++#include <unistd.h>
++
++extern OSStatus annibale_register_avc(bool mirroring);
++
++__attribute__((visibility("default")))
++void H264H7EncoderRegister(void)
++{
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        if (access("/dev/annibale-iris", R_OK | W_OK) == 0)
++            (void)annibale_register_avc(false);
++    });
++}
+diff --git a/userland/src/inject/videotoolbox_replaykit.mm b/userland/src/inject/videotoolbox_replaykit.mm
+index 6140cd8..07ca13c 100644
+--- a/userland/src/inject/videotoolbox_replaykit.mm
++++ b/userland/src/inject/videotoolbox_replaykit.mm
+@@ -2,7 +2,6 @@
+ #import <Foundation/Foundation.h>
+ #import <VideoToolbox/VideoToolbox.h>
+ #import <objc/runtime.h>
+-#include <dispatch/dispatch.h>
+ #include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -74,20 +73,13 @@ id replaced_init(id self, SEL _cmd, CGSize size, id output_path, id codec,
+ 
+ void install_hook(void)
+ {
+-    static int attempts;
+     Class cls = objc_getClass("RPMovieWriter");
+     SEL selector = sel_registerName("initWithWindowSize:outputPath:videoCodecType:audioCodecType:assetWriterSetting:");
+     Method method = cls ? class_getInstanceMethod(cls, selector) : nullptr;
+     if (method) {
+         original_init = method_getImplementation(method);
+         method_setImplementation(method, (IMP)replaced_init);
+-        return;
+     }
+-    if (++attempts >= 50) return;
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC),
+-        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+-            install_hook();
+-        });
+ }
+ 
+ __attribute__((constructor)) void replaykit_encoder_init(void)

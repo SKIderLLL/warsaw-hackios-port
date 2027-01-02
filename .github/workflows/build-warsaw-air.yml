@@ -3,6 +3,10 @@ name: Build warsaw libannibaleair.dylib (arm64e, macOS)
 on:
   workflow_dispatch:
     inputs:
+      measure:
+        description: "Build the Warsaw Measure variant as an artifact only"
+        type: boolean
+        default: false
       userland_branch:
         description: "Upstream hackios-xnu-userland branch"
         type: string
@@ -50,7 +54,13 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/ws"
           cd "$RUNNER_TEMP/ws"
-          git clone --depth 1 --branch "${{ inputs.userland_branch }}" https://github.com/iola1999/hackios-xnu-userland.git hackios-xnu-userland
+          git init -q hackios-xnu-userland
+          git -C hackios-xnu-userland fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git "${{ inputs.userland_branch }}"
+          git -C hackios-xnu-userland checkout --detach FETCH_HEAD
+          if [[ "${{ inputs.measure }}" == true ]]; then
+            git -C hackios-xnu-userland apply "$GITHUB_WORKSPACE/patches/warsaw-measure.patch"
+            echo "CFLAGS=-DWARSAW_PANEL" >> "$GITHUB_ENV"
+          fi
           git -C hackios-xnu-userland log --oneline -n 3
 
       - name: Download, unpack & patch Mesa ${{ inputs.mesa_version }}
@@ -193,8 +203,15 @@ jobs:
           file "$OUT/libannibaleair.dylib"
           ls -lh "$OUT/libannibaleair.dylib"
 
+      - uses: actions/upload-artifact@v4
+        if: inputs.measure
+        with:
+          name: warsaw-air-measure
+          path: ${{ runner.temp }}/artifacts/libannibaleair.dylib
+          if-no-files-found: error
+
       - name: Publish libannibaleair.dylib to Private GitHub Release
-        if: always()
+        if: always() && !inputs.measure
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

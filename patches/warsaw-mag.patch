@@ -1,0 +1,150 @@
+diff --git a/userland/compile_targets.py b/userland/compile_targets.py
+index 15d2baa..28c4532 100755
+--- a/userland/compile_targets.py
++++ b/userland/compile_targets.py
+@@ -31,6 +31,8 @@ else:
+     CLANG_CMD = ["xnu-clang"]
+     BASE_FLAGS = ["-arch", "arm64e", "-isysroot", str(sdk_path), "-miphoneos-version-min=26.0"]
+ 
++if os.environ.get("WARSAW_PANEL") == "1":
++    BASE_FLAGS.append("-DWARSAW_PANEL")
+ XCRUN_CLANG = CLANG_CMD
+ INC_FLAGS = [
+     "-Isrc/boot", "-Isrc/inject", "-Isrc/gfx",
+diff --git a/userland/src/services/input26_mag.c b/userland/src/services/input26_mag.c
+index 198f14c..1a6dd05 100644
+--- a/userland/src/services/input26_mag.c
++++ b/userland/src/services/input26_mag.c
+@@ -125,6 +125,10 @@ input26_mag_copy_event(uint32_t type)
+ 	return valid ? create_mag_event(&sample) : NULL;
+ }
+ 
++#ifdef WARSAW_PANEL
++extern void input26_dispatch_compass(const struct annibale_motion_snapshot_v1 *mag);
++#endif
++
+ void
+ input26_mag_poll(void)
+ {
+@@ -149,6 +153,9 @@ input26_mag_poll(void)
+ 		return;
+ 	}
+ 	last_sequence = sample.sample.sequence;
++#ifdef WARSAW_PANEL
++	input26_dispatch_compass(&sample.sample);
++#endif
+ 	pthread_mutex_lock(&mag_lock);
+ 	cached = sample;
+ 	cached_valid = true;
+diff --git a/userland/src/services/input26_sensor_reader.inc b/userland/src/services/input26_sensor_reader.inc
+index df48a43..f6caa5d 100644
+--- a/userland/src/services/input26_sensor_reader.inc
++++ b/userland/src/services/input26_sensor_reader.inc
+@@ -1,6 +1,6 @@
+ /*
+  * The sensors' one reader. It sleeps in the kernel until a sensor has reported; while the panel is off the motion
+- * sensors do not, and nothing here runs. At most 20 passes a second are made of the 130 reports. Part of
++ * sensors do not, and nothing here runs. The default pass rate is capped at 20 Hz. Part of
+  * input26_service.c.
+  */
+ #define SENSOR_PASS_US          50000
+@@ -30,7 +30,12 @@ sensor_reader_run(__unused void *unused)
+ 			input26_mag_poll();
+ 		}
+ 		poll_environment(sensor_reader.client, sensor_reader.prox_service);
++#ifdef WARSAW_PANEL
++		int64_t gyro_us = atomic_load(&motion_report_interval_us[motion_index(HID_EVENT_TYPE_GYRO)]);
++		usleep(gyro_us > 0 && gyro_us < SENSOR_PASS_US ? (useconds_t)gyro_us : SENSOR_PASS_US);
++#else
+ 		usleep(SENSOR_PASS_US);
++#endif
+ 	}
+ 	return NULL;
+ }
+diff --git a/userland/src/services/input26_service.c b/userland/src/services/input26_service.c
+index 6833f31..d488554 100644
+--- a/userland/src/services/input26_service.c
++++ b/userland/src/services/input26_service.c
+@@ -6,6 +6,10 @@
+ #include <fcntl.h>
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
++#ifdef WARSAW_PANEL
++#include <math.h>
++static _Atomic int64_t compass_interval_us[2];
++#endif
+ #include <pthread.h>
+ #include <pthread/qos.h>
+ #include <stdarg.h>
+@@ -478,6 +482,11 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
+             double asked = -1;
+             if (CFNumberGetValue(value, kCFNumberDoubleType, &asked) && asked >= 0 &&
+                 asked < 4294967295.0) {
++#ifdef WARSAW_PANEL
++                if (srv->spu_usage == 4 || srv->spu_usage == 8) {
++                    atomic_store(&compass_interval_us[srv->spu_usage == 8], (int64_t)asked);
++                }
++#endif
+                 if (srv->spu_usage == 5) {
+                     atomic_store(&spu6_report_interval_us, (int64_t)asked);
+                     say("input26: SPU motion 5 report interval us=%.0f\n", asked);
+@@ -1212,6 +1221,59 @@ dispatch_orientation(int orientation, uint64_t ts)
+ 
+ /* CLSensorFusionServiceSPU::populateDeviceMotion type 3 carries the
+  * initialized 6-axis motion state in a 52-byte vendor-defined payload. */
++#ifdef WARSAW_PANEL
++/* CLCompass7 consumes type 2 on SPU usage 4 or 8, independently of the six-axis stream. */
++void
++input26_dispatch_compass(const struct annibale_motion_snapshot_v1 *mag)
++{
++	static uint64_t last_us[2];
++	if (!spu6_fusion.sequence || (!atomic_load(&compass_interval_us[0]) && !atomic_load(&compass_interval_us[1]))) {
++		return;
++	}
++	struct compass_report {
++		uint8_t type;
++		int8_t calibration;
++		uint16_t status;
++		uint64_t client_id;
++		float reserved, field[3], attitude[4], rate[3], acceleration[3];
++		float heading, accuracy, bias[3], variance[3];
++	} __attribute__((packed)) report = {
++		.type = 2, .calibration = (int8_t)mag->ssc_status, .status = 0x0100,
++		.client_id = mag->sequence, .accuracy = -1.0f
++	};
++	_Static_assert(sizeof(report) == 100, "CMDeviceMotionReport::Compass");
++	memcpy((uint8_t *)&report + offsetof(struct compass_report, attitude), spu6_fusion_report.bytes + 12, 40);
++	for (int i = 0; i < 3; i++) {
++		report.field[i] = mag->xyz_milli[i] / 1000.0f;
++	}
++	/* Resolve the top of the screen against east (field x up) and horizontal north. */
++	float x = spu6_fusion.qx, y = spu6_fusion.qy, z = spu6_fusion.qz, w = spu6_fusion.qw;
++	float ux = 2 * (x*z - y*w), uy = 2 * (y*z + x*w), uz = 1 - 2 * (x*x + y*y);
++	float mx = report.field[0], my = report.field[1], mz = report.field[2];
++	float east = mz*ux - mx*uz, north = my - uy * (mx*ux + my*uy + mz*uz);
++	if (east*east + north*north < 0.01f) {
++		return;
++	}
++	float degrees = atan2f(east, north) * (180.0f / (float)M_PI);
++	report.heading = degrees < 0 ? degrees + 360.0f : degrees;
++	uint64_t now = motion_now_us();
++	for (int i = 0; i < 2; i++) {
++		int64_t interval = atomic_load(&compass_interval_us[i]);
++		if (!interval || now - last_us[i] < (uint64_t)interval || !motion_aux_services[i]) {
++			continue;
++		}
++		IOHIDEventRef event = IOHIDEventCreateVendorDefinedEvent(NULL, mag->received_at,
++		    HID_PAGE_SPU_MOTION, i ? 8 : 4, 0, (const uint8_t *)&report, sizeof(report), 0);
++		if (event) {
++			IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
++			IOHIDVirtualServiceClientDispatchEvent(motion_aux_services[i], event);
++			CFRelease(event);
++			last_us[i] = now;
++		}
++	}
++}
++#endif
++
+ static IOHIDEventRef
+ create_spu6_event(const uint8_t payload[52], uint64_t ts)
+ {

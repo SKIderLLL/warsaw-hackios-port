@@ -3,6 +3,10 @@ name: Build warsaw XNU Kernel & Loader (macOS)
 on:
   workflow_dispatch:
     inputs:
+      intel_runner:
+        description: "Cross-compile on macOS 15 Intel"
+        type: boolean
+        default: false
       build_target:
         description: "What to build"
         type: choice
@@ -11,6 +15,7 @@ on:
         options:
           - "loader-only"
           - "loader-and-kernel"
+          - "kernel-only"
       no_wifi:
         description: "Set NO_WIFI=1 to skip ath12k.o (faster smoke test)"
         type: boolean
@@ -36,8 +41,8 @@ concurrency:
 
 jobs:
   build-warsaw:
-    name: Build on macOS 15 (Apple Silicon)
-    runs-on: macos-15
+    name: Build on macOS 15
+    runs-on: ${{ inputs.intel_runner && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 90
 
     env:
@@ -71,11 +76,15 @@ jobs:
 
       - name: Install Homebrew build tools
         run: |
-          brew update
-          brew install llvm lld sevenzip make || true
-          python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          if [ "${{ inputs.build_target }}" = kernel-only ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install make
+          else
+            brew update
+            brew install llvm lld sevenzip make || true
+            python3 -m pip install --upgrade pip cryptography || python3 -m pip install --break-system-packages cryptography
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          fi
           # Provide `nproc` shim for xnu Makefile on macOS (avoids installing coreutils)
           mkdir -p "$RUNNER_TEMP/bin"
           printf '#!/bin/sh\nsysctl -n hw.ncpu\n' > "$RUNNER_TEMP/bin/nproc"
@@ -85,20 +94,33 @@ jobs:
       - name: Clone hackios-xnu-kernel and apply warsaw patch
         run: |
           mkdir -p "$RUNNER_TEMP/work"
-          git clone --depth 1 --branch "${{ inputs.kernel_branch }}" \
-            https://github.com/iola1999/hackios-xnu-kernel.git \
-            "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          if [ "${{ inputs.kernel_branch }}" = v23-bt ]; then
+            git init "$RUNNER_TEMP/work/hackios-xnu-kernel"
+            git -C "$RUNNER_TEMP/work/hackios-xnu-kernel" fetch --depth 1 https://github.com/iola1999/hackios-xnu-kernel.git bcc3590409f0d70a73af24b4cd960c46f1d1ea48
+            git -C "$RUNNER_TEMP/work/hackios-xnu-kernel" checkout FETCH_HEAD
+          else
+            git clone --depth 1 --branch "${{ inputs.kernel_branch }}" \
+              https://github.com/iola1999/hackios-xnu-kernel.git \
+              "$RUNNER_TEMP/work/hackios-xnu-kernel"
+          fi
           cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
           git checkout -B warsaw-port
           # Apply our complete 3-commit patch (4fd323cf, a1027c61, afe6ee4f)
           git -c user.name="warsaw-ci" -c user.email="warsaw-ci@local" \
             am "$GITHUB_WORKSPACE/patches/xnu-kernel-warsaw.patch"
-          git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-hud.patch"
-          git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-direct-overlay.patch"
-          git apply "$GITHUB_WORKSPACE/patches/warsaw-preempt.patch"
+          if [ "${{ inputs.kernel_branch }}" = v23-bt ]; then
+            git apply "$GITHUB_WORKSPACE/patches/warsaw-mag-cal.patch"
+            git apply "$GITHUB_WORKSPACE/patches/warsaw-iris-rate.patch"
+            git apply "$GITHUB_WORKSPACE/patches/warsaw-camera-kernel.patch"
+          else
+            git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-hud.patch"
+            git apply "$GITHUB_WORKSPACE/patches/gpu2/warsaw-direct-overlay.patch"
+            git apply "$GITHUB_WORKSPACE/patches/warsaw-preempt.patch"
+          fi
           git log --oneline -n 5
 
       - name: Build xnuloader (loader-phone.efi + loader-payload.bin)
+        if: inputs.build_target != 'kernel-only'
         run: |
           cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
           mkdir -p out
@@ -110,7 +132,7 @@ jobs:
           cat out/loader.sha256
 
       - name: Prepare XNU 12377 source & dependencies
-        if: inputs.build_target == 'loader-and-kernel'
+        if: inputs.build_target != 'loader-only'
         run: |
           cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
           mkdir -p out
@@ -122,14 +144,14 @@ jobs:
           fi
 
       - name: Apply v78 zero-VM kernel overlay (/dev/hakios_fp + App Store parity)
-        if: inputs.build_target == 'loader-and-kernel' && inputs.enable_v78_zero_vm
+        if: inputs.build_target != 'loader-only' && inputs.enable_v78_zero_vm
         run: |
           cd "$RUNNER_TEMP/work/hackios-xnu-kernel"
           source xnu26/env-macos.sh
           python3 "$GITHUB_WORKSPACE/overlays/v78-zero-vm/kernel/apply_kernel_v78.py" "$XNU26_SRC" "$PWD" 2>&1 | tee out/v78-kernel-overlay.log
 
       - name: Build XNU 12377 kernel (with WARSAW_PANEL)
-        if: inputs.build_target == 'loader-and-kernel'
+        if: inputs.build_target != 'loader-only'
         env:
           NO_WIFI: ${{ inputs.no_wifi && '1' || '' }}
         run: |
@@ -202,7 +224,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Publish artifacts to Private GitHub Release (fallback if artifact quota full)
-        if: always()
+        if: always() && inputs.kernel_branch != 'v23-bt'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

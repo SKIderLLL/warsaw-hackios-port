@@ -3,16 +3,25 @@ name: Build warsaw iOS 26 Userland & flashboot.apfs (macOS)
 on:
   workflow_dispatch:
     inputs:
+      intel_runner:
+        description: "Cross-compile on macOS 15 Intel"
+        type: boolean
+        default: false
+      component:
+        description: "Build only this warsaw component without IPSW extraction"
+        type: choice
+        options: [full, input26-service, video, camera]
+        default: full
       skip_ipsw_extract:
         description: "Dry-run check only (skip 10.4 GB IPSW download)"
         type: boolean
         required: false
         default: false
       userland_branch:
-        description: "Upstream hackios-xnu-userland branch"
+        description: "Upstream hackios-xnu-userland ref"
         type: string
         required: false
-        default: "k90-port"
+        default: "4b1cd7da09dfd6555a16e8dd2d64a750ae784297"
       enable_v78_zero_vm:
         description: "Build and stage v78 zero-VM Apple ID / App Store / iCloud / APNs userland stack"
         type: boolean
@@ -32,13 +41,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  component:
+    if: inputs.component == 'input26-service' || inputs.component == 'video' || inputs.component == 'camera'
+    runs-on: ${{ inputs.intel_runner && 'macos-15-intel' || (inputs.component == 'video' || inputs.component == 'camera') && 'macos-15' || 'macos-26' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: iola1999/hackios-xnu-userland
+          ref: 4b1cd7da09dfd6555a16e8dd2d64a750ae784297
+          path: hackios-xnu-userland
+      - uses: actions/checkout@v4
+        if: inputs.component == 'video' || inputs.component == 'camera'
+        with:
+          repository: iola1999/hackios-xnu-kernel
+          ref: bcc3590409f0d70a73af24b4cd960c46f1d1ea48
+          path: hackios-xnu-kernel
+          sparse-checkout: xnu/files/bsd/sys
+      - name: Build Warsaw component
+        working-directory: hackios-xnu-userland/userland
+        run: |
+          git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-mag.patch"
+          export WARSAW_PANEL=1
+          if [ "${{ inputs.component }}" != input26-service ]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+            xcrun -sdk iphoneos --show-sdk-version
+            git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-video.patch"
+            if [ "${{ inputs.component }}" = camera ]; then
+              git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-camera.patch"
+              python3 compile_targets.py --target libannibale-media.dylib
+            fi
+            python3 compile_targets.py --target libannibale-vt.dylib
+            python3 compile_targets.py --target H264H7.videoencoder
+          else
+            python3 compile_targets.py --target input26-service
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warsaw-${{ inputs.component }}
+          path: |
+            hackios-xnu-userland/userland/obj/input26-service
+            hackios-xnu-userland/userland/obj/libannibale-media.dylib
+            hackios-xnu-userland/userland/obj/libannibale-vt.dylib
+            hackios-xnu-userland/userland/obj/H264H7.videoencoder
+          if-no-files-found: error
+
   nativemetal:
-    if: ${{ !inputs.skip_ipsw_extract }}
+    if: ${{ inputs.component == 'full' && !inputs.skip_ipsw_extract }}
     uses: ./.github/workflows/build-warsaw-nativemetal.yml
 
   build-userland:
     needs: nativemetal
-    if: ${{ !cancelled() && (inputs.skip_ipsw_extract || needs.nativemetal.result == 'success') }}
+    if: ${{ !cancelled() && inputs.component == 'full' && (inputs.skip_ipsw_extract || needs.nativemetal.result == 'success') }}
     name: Build iOS 26 Userland on macOS 26 / Xcode 26.6
     runs-on: macos-26
     timeout-minutes: 90
@@ -81,7 +137,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ws"
           cd "$RUNNER_TEMP/ws"
           git clone --depth 1 --branch main https://github.com/iola1999/hackios-redmi-k90-annibale.git top
-          git clone --depth 1 --branch "${{ inputs.userland_branch }}" https://github.com/iola1999/hackios-xnu-userland.git hackios-xnu-userland
+          git init hackios-xnu-userland
+          git -C hackios-xnu-userland fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git "${{ inputs.userland_branch }}"
+          git -C hackios-xnu-userland checkout --detach FETCH_HEAD
           git clone --depth 1 --branch k90-port https://github.com/iola1999/hackios-xnu-kernel.git hackios-xnu-kernel
           git clone --depth 1 --branch k90-port https://github.com/iola1999/TrollStore.git TrollStore
           # macOS 15 Xcode's ld/tapi does not recognize arm64e.x1-ios in .tbd stubs
@@ -140,6 +198,9 @@ jobs:
           cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
           # Do not fail CI when private annibale/warsaw camera sensormodules are absent;
           # warsaw camera tables (.tab/.isp) and firmware are merged locally on Windows/WSL2.
+          git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-mag.patch"
+          git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-video.patch"
+          git -C .. apply "$GITHUB_WORKSPACE/patches/warsaw-camera.patch"
           python3 -c '
           p = "build.sh"
           s = open(p, "r", encoding="utf-8").read()
@@ -167,6 +228,7 @@ jobs:
           cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
           mkdir -p "$RUNNER_TEMP/artifacts"
           git -C ../../hackios-xnu-kernel apply "$GITHUB_WORKSPACE/overlays/nativemetal/metal-plugin.patch"
+          export WARSAW_PANEL=1
           git -C .. apply --directory=userland "$GITHUB_WORKSPACE/overlays/nativemetal/sb-metal.patch"
           git -C .. apply --directory=userland "$GITHUB_WORKSPACE/overlays/nativemetal/mercury-fps-cap.patch"
           IOS=../ios26 COMPILE_ONLY=1 SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/userland-build.log"
@@ -216,7 +278,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/ws/hackios-xnu-userland/userland"
-          IOS=../ios26 FLASHBOOT=1 FLASHBOOT_ONLY=1 CRYPTEXES=flash SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/flashboot-build.log"
+          WARSAW_PANEL=1 IOS=../ios26 FLASHBOOT=1 FLASHBOOT_ONLY=1 CRYPTEXES=flash SHARE=1 bash build.sh 2>&1 | tee "$RUNNER_TEMP/artifacts/flashboot-build.log"
           ls -lh flashboot.apfs
 
       - name: Stage artifacts & publish to Private GitHub Release
