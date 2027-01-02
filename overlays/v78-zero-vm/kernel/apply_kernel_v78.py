@@ -467,6 +467,9 @@ def patch_vfs_syscalls(xnu_src: pathlib.Path) -> None:
 
     if 'strlcpy(sfs.f_fstypename, "apfs", MFSNAMELEN);' not in text:
         old_sfs2 = (
+            "\t\tsfs.f_ffree = (user64_long_t)sfsp->f_ffree;\n"
+            "\t\tsfs.f_fsid = sfsp->f_fsid;\n"
+            "\t\tsfs.f_owner = sfsp->f_owner;\n"
             "\t\tvfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);\n"
             "\t\tstrlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);\n"
             "\t\tstrlcpy(&sfs.f_mntfromname[0], &sfsp->f_mntfromname[0], MNAMELEN);\n"
