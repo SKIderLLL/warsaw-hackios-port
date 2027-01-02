@@ -10,7 +10,7 @@ on:
       component:
         description: "Build only this warsaw component without IPSW extraction"
         type: choice
-        options: [full, input26-service, heading, video, camera]
+        options: [full, input26-service, heading, video, camera, measure]
         default: full
       skip_ipsw_extract:
         description: "Dry-run check only (skip 10.4 GB IPSW download)"
@@ -41,6 +41,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  measure:
+    if: inputs.component == 'measure'
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -DWARSAW_PANEL -Os -fobjc-arc -dynamiclib tools/warsaw-measure.m -framework Foundation -framework ARKit -o warsaw-measure.dylib
+          codesign -f -s - warsaw-measure.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warsaw-measure
+          path: warsaw-measure.dylib
+
   heading:
     if: inputs.component == 'heading'
     runs-on: macos-26
