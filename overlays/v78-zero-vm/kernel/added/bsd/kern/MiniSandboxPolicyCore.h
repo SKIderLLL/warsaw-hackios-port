@@ -549,7 +549,6 @@ rw_msbx_is_jb_leaf_name(const char *leaf)
 	    strncmp(leaf, "com.rileytestut.", 16u) == 0 ||
 	    strncmp(leaf, "com.SideStore.", 14u) == 0 ||
 	    strncmp(leaf, "com.redwood.", 12u) == 0 ||
-	    strncmp(leaf, "com.annibale.", 13u) == 0 ||
 	    strncmp(leaf, "redwood-", 8u) == 0 ||
 	    strncmp(leaf, "Sileo", 5u) == 0 ||
 	    strncmp(leaf, "Cydia", 5u) == 0 ||
@@ -674,14 +673,11 @@ rw_msbx_is_jb_hidden_path(const char *path)
 		    rw_msbx_path_eq_or_under(path, "/Applications/Cydia.app", 23u) ||
 		    rw_msbx_path_eq_or_under(path, "/Applications/Zebra.app", 23u) ||
 		    rw_msbx_path_eq_or_under(path, "/Applications/Filza.app", 23u) ||
-		    rw_msbx_path_eq_or_under(path, "/Applications/NewTerm.app", 25u) ||
-		    rw_msbx_path_eq_or_under(path, "/Applications/TrollStore.app", 28u) ||
-		    rw_msbx_path_eq_or_under(path, "/Applications/TrollStorePersistenceHelper.app", 45u);
+		    rw_msbx_path_eq_or_under(path, "/Applications/NewTerm.app", 25u);
 	case 'L':
 		return rw_msbx_path_eq_or_under(path, "/Library/LaunchDaemons", 22u);
 	case 'S':
-		return strncmp(path, "/System/Library/LaunchDaemons/com.redwood.", 42u) == 0 ||
-		    strncmp(path, "/System/Library/LaunchDaemons/com.annibale.", 43u) == 0;
+		return strncmp(path, "/System/Library/LaunchDaemons/com.redwood.", 42u) == 0;
 	case 'b':
 		return rw_msbx_path_eq_or_under(path, "/bin/chmod", 10u) ||
 		    rw_msbx_path_eq_or_under(path, "/bin/cp", 7u) ||
@@ -920,8 +916,8 @@ rw_msbx_should_deny_app_readdir(struct RwMiniSandboxState *st, uint32_t valcat,
 
 /*
  * Wave 57: Block loopback TCP probes to SSH/Frida/on-device daemon ports
- * (22, 44, 2222, 6969, 8099, 19836, 27042) strictly from App Store third-party
- * apps (returns ECONNREFUSED; leaves HTTPS/DNS/Clash/Hiddify proxy ports untouched).
+ * (22, 44, 2222, 6969, 8099, 27042) strictly from App Store third-party apps
+ * (returns ECONNREFUSED; leaves HTTPS/DNS/Clash/Hiddify proxy ports untouched).
  */
 RW_MSBX_INLINE bool
 rw_msbx_is_jb_probe_port(uint16_t portHostOrder)
@@ -931,7 +927,6 @@ rw_msbx_is_jb_probe_port(uint16_t portHostOrder)
 	    portHostOrder == 2222u ||
 	    portHostOrder == 6969u ||
 	    portHostOrder == 8099u ||
-	    portHostOrder == 19836u ||
 	    portHostOrder == 27042u;
 }
 

@@ -159,9 +159,11 @@ miniamfi_copy_teamid(struct proc *proc, char *out_buf, size_t out_size)
 
 def patch_kern_proc(xnu_src: pathlib.Path) -> None:
     p = xnu_src / "bsd/kern/kern_proc.c"
-    text = p.read_text(encoding="utf-8")
-    new_marker = "retflags &= ~CS_DEBUGGED;"
-    old_block = (
+    replace_once(
+        p,
+        "\t\tif (uaddr != USER_ADDR_NULL) {\n"
+        "\t\t\terror = copyout(&retflags, uaddr, sizeof(uint32_t));\n"
+        "\t\t}\n",
         "\t\t{\n"
         "\t\t\textern bool rw_minimac_is_app_store_hidden(proc_t p);\n"
         "\t\t\tif (pt == current_proc() && rw_minimac_is_app_store_hidden(pt)) {\n"
@@ -170,45 +172,10 @@ def patch_kern_proc(xnu_src: pathlib.Path) -> None:
         "\t\t}\n"
         "\t\tif (uaddr != USER_ADDR_NULL) {\n"
         "\t\t\terror = copyout(&retflags, uaddr, sizeof(uint32_t));\n"
-        "\t\t}\n"
+        "\t\t}\n",
+        "rw_minimac_is_app_store_hidden(pt)",
+        "bsd/kern/kern_proc.c: CS_OPS_STATUS stock parity",
     )
-    new_block = (
-        "\t\t{\n"
-        "\t\t\textern bool rw_minimac_is_app_store_hidden(proc_t p);\n"
-        "\t\t\textern bool rw_minimac_jb_diag_active(void);\n"
-        "\t\t\tif (pt == current_proc() && rw_minimac_is_app_store_hidden(pt)) {\n"
-        "\t\t\t\tretflags |= (CS_VALID | CS_HARD | CS_KILL | CS_RESTRICT | CS_ENFORCEMENT | CS_REQUIRE_LV | CS_ENTITLEMENTS_VALIDATED);\n"
-        "\t\t\t\tretflags &= ~CS_DEBUGGED;\n"
-        "\t\t\t}\n"
-        "\t\t\tif (rw_minimac_jb_diag_active()) {\n"
-        "\t\t\t\textern void rw_minimac_jb_diag_csops(proc_t p, uint32_t ops, uint32_t flags);\n"
-        "\t\t\t\trw_minimac_jb_diag_csops(current_proc(), ops, retflags);\n"
-        "\t\t\t}\n"
-        "\t\t}\n"
-        "\t\tif (uaddr != USER_ADDR_NULL) {\n"
-        "\t\t\terror = copyout(&retflags, uaddr, sizeof(uint32_t));\n"
-        "\t\t}\n"
-    )
-    if new_marker in text:
-        print("  [skip] bsd/kern/kern_proc.c: CS_OPS_STATUS stock parity (already applied)")
-    elif old_block in text:
-        replace_once(
-            p,
-            old_block,
-            new_block,
-            new_marker,
-            "bsd/kern/kern_proc.c: CS_OPS_STATUS stock parity (upgrade)",
-        )
-    else:
-        replace_once(
-            p,
-            "\t\tif (uaddr != USER_ADDR_NULL) {\n"
-            "\t\t\terror = copyout(&retflags, uaddr, sizeof(uint32_t));\n"
-            "\t\t}\n",
-            new_block,
-            new_marker,
-            "bsd/kern/kern_proc.c: CS_OPS_STATUS stock parity",
-        )
     replace_once(
         p,
         "\t\tidentity = ops == CS_OPS_TEAMID ? csproc_get_teamid(pt) : cs_identity_get(pt);\n"
@@ -236,10 +203,14 @@ def patch_kern_proc(xnu_src: pathlib.Path) -> None:
 def patch_vfs_lookup(xnu_src: pathlib.Path) -> None:
     p = xnu_src / "bsd/vfs/vfs_lookup.c"
     text = p.read_text(encoding="utf-8")
-    changed = False
-
-    hide_marker = "rw_minimac_should_hide_jb_path"
-    diag_k1_marker = "rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 1);"
+    marker = "rw_minimac_should_hide_jb_path"
+    if marker in text:
+        print("  [skip] bsd/vfs/vfs_lookup.c: hide jb paths (already applied)")
+        return
+    # Anchor right before `error = lookup(ndp);` inside namei()
+    old = "\tndp->ni_cnd.cn_nameiop = LOOKUP;"
+    if old not in text:
+        old = "\terror = lookup(ndp);"
     insert = (
         "\t/* v78: hide jailbreak/bootstrap paths from App Store third-party apps */\n"
         "\tif (ndp->ni_pathlen >= 3 && cnp->cn_pnbuf[0] == '/') {\n"
@@ -251,141 +222,22 @@ def patch_vfs_lookup(xnu_src: pathlib.Path) -> None:
         "\t\tif (_jb_cand) {\n"
         "\t\t\textern bool rw_minimac_should_hide_jb_path(proc_t p, const char *path);\n"
         "\t\t\tif (rw_minimac_should_hide_jb_path(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf)) {\n"
-        "\t\t\t\textern bool rw_minimac_jb_diag_active(void);\n"
-        "\t\t\t\tif (rw_minimac_jb_diag_active()) {\n"
-        "\t\t\t\t\textern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);\n"
-        "\t\t\t\t\trw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 1);\n"
-        "\t\t\t\t}\n"
         "\t\t\t\terror = ENOENT;\n"
         "\t\t\t\tgoto error_out;\n"
         "\t\t\t}\n"
         "\t\t}\n"
         "\t}\n\n"
     )
-    if hide_marker in text:
-        print("  [skip] bsd/vfs/vfs_lookup.c: hide jb paths (already applied)")
-        if diag_k1_marker in text:
-            print("  [skip] bsd/vfs/vfs_lookup.c: jb_diag namei kind=1 (already applied)")
-        else:
-            old_enoent = (
-                "\t\t\tif (rw_minimac_should_hide_jb_path(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf)) {\n"
-                "\t\t\t\terror = ENOENT;\n"
-                "\t\t\t\tgoto error_out;\n"
-                "\t\t\t}\n"
-            )
-            new_enoent = (
-                "\t\t\tif (rw_minimac_should_hide_jb_path(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf)) {\n"
-                "\t\t\t\textern bool rw_minimac_jb_diag_active(void);\n"
-                "\t\t\t\tif (rw_minimac_jb_diag_active()) {\n"
-                "\t\t\t\t\textern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);\n"
-                "\t\t\t\t\trw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 1);\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\terror = ENOENT;\n"
-                "\t\t\t\tgoto error_out;\n"
-                "\t\t\t}\n"
-            )
-            if text.count(old_enoent) == 1:
-                text = text.replace(old_enoent, new_enoent, 1)
-                changed = True
-                print("  [ok]   bsd/vfs/vfs_lookup.c: jb_diag namei kind=1 (upgrade)")
-            else:
-                print(
-                    "  [warn] bsd/vfs/vfs_lookup.c: jb_diag namei kind=1 upgrade anchor not matched "
-                    f"(count={text.count(old_enoent)}), skipping"
-                )
-    else:
-        anchor_exact = "\tndp->ni_pathlen = (u_int)bytes_copied;\n\tbytes_copied = 0;\n"
-        if text.count(anchor_exact) == 1:
-            text = text.replace(anchor_exact, anchor_exact + "\n" + insert, 1)
-            changed = True
-            print("  [ok]   bsd/vfs/vfs_lookup.c: hide jb & /annibale management paths + jb_diag kind=1 (namei exact anchor)")
-        elif text.count("\tif (ndp->ni_pathlen >= MAXPATHLEN) {") == 1:
-            text = text.replace(
-                "\tif (ndp->ni_pathlen >= MAXPATHLEN) {",
-                insert + "\tif (ndp->ni_pathlen >= MAXPATHLEN) {",
-                1,
-            )
-            changed = True
-            print("  [ok]   bsd/vfs/vfs_lookup.c: hide jb & /annibale management paths + jb_diag kind=1")
-        else:
-            raise RuntimeError("anchor not found in bsd/vfs/vfs_lookup.c")
-
-    # Optional jb_diag hook kind=2 (found path, right after volfs_vp = NULLVP; before return 0;)
-    diag_k2_marker = "rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 2);"
-    if diag_k2_marker in text:
-        print("  [skip] bsd/vfs/vfs_lookup.c: jb_diag namei kind=2 (already applied)")
-    else:
-        old_k2 = (
-            "\t\t\t\tvolfs_vp = NULLVP;\n"
-            "\t\t\t}\n"
-            "\n"
-            "\t\t\treturn 0;\n"
-            "\t\t}\n"
-        )
-        new_k2 = (
-            "\t\t\t\tvolfs_vp = NULLVP;\n"
-            "\t\t\t}\n"
-            "\n"
-            "\t\t\tif (cnp->cn_pnbuf != NULL && cnp->cn_pnbuf[0] == '/') {\n"
-            "\t\t\t\textern bool rw_minimac_jb_diag_active(void);\n"
-            "\t\t\t\tif (rw_minimac_jb_diag_active()) {\n"
-            "\t\t\t\t\textern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);\n"
-            "\t\t\t\t\trw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 2);\n"
-            "\t\t\t\t}\n"
-            "\t\t\t}\n"
-            "\t\t\treturn 0;\n"
-            "\t\t}\n"
-        )
-        if text.count(old_k2) == 1:
-            text = text.replace(old_k2, new_k2, 1)
-            changed = True
-            print("  [ok]   bsd/vfs/vfs_lookup.c: jb_diag namei kind=2 (found path)")
-        else:
-            print(
-                "  [warn] bsd/vfs/vfs_lookup.c: optional jb_diag namei kind=2 anchor not matched "
-                f"(count={text.count(old_k2)}), skipping"
-            )
-
-    # Optional jb_diag hook kind=0 (error/miss exit, right before freeing cnp->cn_pnbuf)
-    diag_k0_marker = "rw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 0);"
-    if diag_k0_marker in text:
-        print("  [skip] bsd/vfs/vfs_lookup.c: jb_diag namei kind=0 (already applied)")
-    else:
-        old_k0 = (
-            "\t\tvolfs_vp = NULLVP;\n"
-            "\t}\n"
-            "\n"
-            "\tif ((cnp->cn_flags & HASBUF)) {\n"
-            "\t\tcnp->cn_flags &= ~HASBUF;\n"
-            "\t\tnamei_free(cnp->cn_pnbuf, cnp->cn_pnlen);\n"
-        )
-        new_k0 = (
-            "\t\tvolfs_vp = NULLVP;\n"
-            "\t}\n"
-            "\n"
-            "\tif (cnp->cn_pnbuf != NULL && cnp->cn_pnbuf[0] == '/') {\n"
-            "\t\textern bool rw_minimac_jb_diag_active(void);\n"
-            "\t\tif (rw_minimac_jb_diag_active()) {\n"
-            "\t\t\textern void rw_minimac_jb_diag_namei(proc_t p, const char *path, int kind);\n"
-            "\t\t\trw_minimac_jb_diag_namei(vfs_context_proc(cnp->cn_context), cnp->cn_pnbuf, 0);\n"
-            "\t\t}\n"
-            "\t}\n"
-            "\tif ((cnp->cn_flags & HASBUF)) {\n"
-            "\t\tcnp->cn_flags &= ~HASBUF;\n"
-            "\t\tnamei_free(cnp->cn_pnbuf, cnp->cn_pnlen);\n"
-        )
-        if text.count(old_k0) == 1:
-            text = text.replace(old_k0, new_k0, 1)
-            changed = True
-            print("  [ok]   bsd/vfs/vfs_lookup.c: jb_diag namei kind=0 (error/miss exit)")
-        else:
-            print(
-                "  [warn] bsd/vfs/vfs_lookup.c: optional jb_diag namei kind=0 anchor not matched "
-                f"(count={text.count(old_k0)}), skipping"
-            )
-
-    if changed:
-        p.write_text(text, encoding="utf-8")
+    anchor_exact = "\tndp->ni_pathlen = (u_int)bytes_copied;\n\tbytes_copied = 0;\n"
+    if text.count(anchor_exact) == 1:
+        p.write_text(text.replace(anchor_exact, anchor_exact + "\n" + insert, 1), encoding="utf-8")
+        print("  [ok]   bsd/vfs/vfs_lookup.c: hide jb & /annibale management paths (namei exact anchor)")
+        return
+    if text.count("\tif (ndp->ni_pathlen >= MAXPATHLEN) {") == 1:
+        p.write_text(text.replace("\tif (ndp->ni_pathlen >= MAXPATHLEN) {", insert + "\tif (ndp->ni_pathlen >= MAXPATHLEN) {", 1), encoding="utf-8")
+        print("  [ok]   bsd/vfs/vfs_lookup.c: hide jb & /annibale management paths")
+        return
+    raise RuntimeError("anchor not found in bsd/vfs/vfs_lookup.c")
 
 
 def patch_vfs_syscalls(xnu_src: pathlib.Path) -> None:
@@ -465,57 +317,8 @@ def patch_vfs_syscalls(xnu_src: pathlib.Path) -> None:
     else:
         print("  [skip] bsd/vfs/vfs_syscalls.c: APFS identity parity (already applied)")
 
-    if 'strlcpy(sfs.f_fstypename, "apfs", MFSNAMELEN);' not in text:
-        old_sfs2 = (
-            "\t\tvfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);\n"
-            "\t\tstrlcpy(&sfs.f_mntonname[0], &sfsp->f_mntonname[0], MNAMELEN);\n"
-            "\t\tstrlcpy(&sfs.f_mntfromname[0], &sfsp->f_mntfromname[0], MNAMELEN);\n"
-        )
-        new_sfs2 = old_sfs2 + (
-            "\t\t{\n"
-            "\t\t\textern bool rw_minimac_is_app_store_hidden(proc_t p);\n"
-            "\t\t\tif (rw_minimac_is_app_store_hidden(current_proc())) {\n"
-            "\t\t\t\tif (strcmp(sfs.f_mntonname, \"/\") == 0) {\n"
-            "\t\t\t\t\tstrlcpy(sfs.f_fstypename, \"apfs\", MFSNAMELEN);\n"
-            "\t\t\t\t\tstrlcpy(sfs.f_mntfromname, \"/dev/disk1s1s1\", MNAMELEN);\n"
-            "\t\t\t\t} else if (strcmp(sfs.f_mntonname, \"/private/var\") == 0) {\n"
-            "\t\t\t\t\tstrlcpy(sfs.f_fstypename, \"apfs\", MFSNAMELEN);\n"
-            "\t\t\t\t\tstrlcpy(sfs.f_mntfromname, \"/dev/disk1s2\", MNAMELEN);\n"
-            "\t\t\t\t\tsfs.f_flags |= (MNT_NOSUID | MNT_NODEV);\n"
-            "\t\t\t\t}\n"
-            "\t\t\t}\n"
-            "\t\t}\n"
-        )
-        if text.count(old_sfs2) != 1:
-            raise RuntimeError("anchor 4 (statfs/MFSNAMELEN identity) not found in bsd/vfs/vfs_syscalls.c")
-        text = text.replace(old_sfs2, new_sfs2, 1)
-        changed = True
-        print("  [ok]   bsd/vfs/vfs_syscalls.c: App Store APFS identity parity (MFSNAMELEN)")
-    else:
-        print("  [skip] bsd/vfs/vfs_syscalls.c: APFS identity parity MFSNAMELEN (already applied)")
-
     if changed:
         p.write_text(text, encoding="utf-8")
-
-
-def patch_kern_mib(xnu_src: pathlib.Path) -> None:
-    replace_once(
-        xnu_src / "bsd/kern/kern_mib.c",
-        "\t\t{\n"
-        "\t\t\tcpufamily = cpuid_get_cpufamily();\n"
-        "\t\t}\n",
-        "\t\t{\n"
-        "\t\t\tcpufamily = cpuid_get_cpufamily();\n"
-        "\t\t}\n"
-        "\t\t{\n"
-        "\t\t\textern bool rw_minimac_is_app_store_hidden(proc_t p);\n"
-        "\t\t\tif (cpufamily == 0 && rw_minimac_is_app_store_hidden(req->p)) {\n"
-        "\t\t\t\tcpufamily = (int)CPUFAMILY_ARM_TILOS;\n"
-        "\t\t\t}\n"
-        "\t\t}\n",
-        "CPUFAMILY_ARM_TILOS",
-        "bsd/kern/kern_mib.c: hw.cpufamily fallback parity",
-    )
 
 
 def patch_sysctl_parity(xnu_src: pathlib.Path) -> None:
@@ -653,7 +456,6 @@ def main() -> int:
     patch_kern_proc(xnu_src)
     patch_vfs_lookup(xnu_src)
     patch_vfs_syscalls(xnu_src)
-    patch_kern_mib(xnu_src)
     patch_sysctl_parity(xnu_src)
     print("=== v78 zero-VM kernel overlay applied cleanly ===")
     return 0
