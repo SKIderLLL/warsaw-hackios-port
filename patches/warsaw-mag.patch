@@ -37,7 +37,7 @@ index 198f14c..1a6dd05 100644
  	cached = sample;
  	cached_valid = true;
 diff --git a/userland/src/services/input26_sensor_reader.inc b/userland/src/services/input26_sensor_reader.inc
-index df48a43..f6caa5d 100644
+index df48a43..f4ab2b8 100644
 --- a/userland/src/services/input26_sensor_reader.inc
 +++ b/userland/src/services/input26_sensor_reader.inc
 @@ -1,6 +1,6 @@
@@ -48,13 +48,15 @@ index df48a43..f6caa5d 100644
   * input26_service.c.
   */
  #define SENSOR_PASS_US          50000
-@@ -30,7 +30,12 @@ sensor_reader_run(__unused void *unused)
+@@ -30,7 +30,14 @@ sensor_reader_run(__unused void *unused)
  			input26_mag_poll();
  		}
  		poll_environment(sensor_reader.client, sensor_reader.prox_service);
 +#ifdef WARSAW_PANEL
 +		int64_t gyro_us = atomic_load(&motion_report_interval_us[motion_index(HID_EVENT_TYPE_GYRO)]);
-+		usleep(gyro_us > 0 && gyro_us < SENSOR_PASS_US ? (useconds_t)gyro_us : SENSOR_PASS_US);
++		/* At 100 Hz the blocking sensor wait already paces the reader. */
++		if (gyro_us <= 0 || gyro_us > 10000)
++			usleep(gyro_us > 0 && gyro_us < SENSOR_PASS_US ? (useconds_t)gyro_us : SENSOR_PASS_US);
 +#else
  		usleep(SENSOR_PASS_US);
 +#endif
@@ -62,7 +64,7 @@ index df48a43..f6caa5d 100644
  	return NULL;
  }
 diff --git a/userland/src/services/input26_service.c b/userland/src/services/input26_service.c
-index 6833f31..d488554 100644
+index 6833f31..7c98c02 100644
 --- a/userland/src/services/input26_service.c
 +++ b/userland/src/services/input26_service.c
 @@ -6,6 +6,10 @@
@@ -76,7 +78,18 @@ index 6833f31..d488554 100644
  #include <pthread.h>
  #include <pthread/qos.h>
  #include <stdarg.h>
-@@ -478,6 +482,11 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
+@@ -297,6 +301,10 @@ motion_dispatch_due(uint32_t event_type)
+ 	if (now - motion_last_dispatch_us[index] < (uint64_t)interval) {
+ 		return false;
+ 	}
++#ifdef WARSAW_PANEL
++	/* Keep the high-rate cadence across late arrivals. */
++	if (interval <= 10000) now -= (now - motion_last_dispatch_us[index]) % (uint64_t)interval;
++#endif
+ 	motion_last_dispatch_us[index] = now;
+ 	return true;
+ }
+@@ -478,6 +486,11 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
              double asked = -1;
              if (CFNumberGetValue(value, kCFNumberDoubleType, &asked) && asked >= 0 &&
                  asked < 4294967295.0) {
@@ -88,7 +101,7 @@ index 6833f31..d488554 100644
                  if (srv->spu_usage == 5) {
                      atomic_store(&spu6_report_interval_us, (int64_t)asked);
                      say("input26: SPU motion 5 report interval us=%.0f\n", asked);
-@@ -1212,6 +1221,59 @@ dispatch_orientation(int orientation, uint64_t ts)
+@@ -1212,6 +1225,59 @@ dispatch_orientation(int orientation, uint64_t ts)
  
  /* CLSensorFusionServiceSPU::populateDeviceMotion type 3 carries the
   * initialized 6-axis motion state in a 52-byte vendor-defined payload. */
@@ -148,3 +161,14 @@ index 6833f31..d488554 100644
  static IOHIDEventRef
  create_spu6_event(const uint8_t payload[52], uint64_t ts)
  {
+@@ -1243,6 +1309,10 @@ dispatch_spu6_motion(void)
+ 		if (spu6_last_dispatch_us != 0 && now - spu6_last_dispatch_us < (uint64_t)interval) {
+ 			return;
+ 		}
++#ifdef WARSAW_PANEL
++		/* Keep the high-rate cadence across late arrivals. */
++		if (interval <= 10000) now -= (now - spu6_last_dispatch_us) % (uint64_t)interval;
++#endif
+ 		spu6_last_dispatch_us = now;
+ 	}
+ 	IOHIDEventRef event = create_spu6_event(spu6_fusion_report.bytes,
